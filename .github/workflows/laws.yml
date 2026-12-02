@@ -1,0 +1,65 @@
+name: Package laws
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_VERSION: v0.4.2-pre
+
+jobs:
+  laws:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            sha256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Hirsel toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -eu
+          asset="hirsel-$HIRSEL_VERSION-$TARGET.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$asset" \
+            -o "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$SHA256" "$RUNNER_TEMP/$asset" | shasum -a 256 -c -
+          prefix="$RUNNER_TEMP/hirsel"
+          mkdir "$prefix"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$prefix"
+          test -x "$prefix/hirsel"
+          echo "$prefix" >> "$GITHUB_PATH"
+      - name: Check formatting, package and authority
+        run: |
+          hirsel fmt --check .
+          hirsel check . --frozen
+          hirsel audit . --frozen
+      - name: Run package laws
+        run: |
+          for backend in cranelift llvm; do
+            hirsel test . --locked --rerun --test-timeout 300 --backend "$backend" -j 2
+          done
+      - name: Check client against scripted TLS peer
+        run: python3 tests/scripted_peer.py
+      - name: Pack content
+        run: hirsel pack . --frozen -o "$RUNNER_TEMP/postgres.hpkg"

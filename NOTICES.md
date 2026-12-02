@@ -1,0 +1,6 @@
+# Third-party notices
+
+The scripted peer uses the published SCRAM test vector from
+[RFC 7677](https://www.rfc-editor.org/rfc/rfc7677#section-3).
+The test derives the proof and verifier for PostgreSQL's empty SCRAM name
+using the algorithm in [RFC 5802](https://www.rfc-editor.org/rfc/rfc5802#section-3).

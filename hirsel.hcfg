@@ -2,6 +2,7 @@ pkg_v1.Package(
     name: "hirsel.ai/postgres",
     version: "1.0.0",
     min_hirsel: "0.4.4",
+    description: Some("PostgreSQL client with TLS and streaming query results."),
     charge: ChargeV1,
     sources: [
         ("postgres.hirsel", "postgres"),
