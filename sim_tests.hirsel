@@ -1,13 +1,5 @@
-type Script: key + send =
-    StartupError
-    | TruncatedFrame
-    | ReadyDeadline
-    | FatalDuringSync
-    | CommaHost
-    | SelectAnswer
-    | ParameterDiagnostics
-    | FlightFusion
-    | BulkRows
+type Script: key + send = StartupError | TruncatedFrame | ReadyDeadline | FatalDuringSync
+    | CommaHost | SelectAnswer | ParameterDiagnostics | FlightFusion | BulkRows
 
 type Link: send {
     port: Served[NetOp],
