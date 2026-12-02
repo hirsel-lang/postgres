@@ -292,38 +292,31 @@ fn frame(mut r: ReadHalf, mut body: Bytes, expected: Bytes, until: Until) -> Res
     Ok(tag)
 }
 
-fn end_at(b: Bytes, mut at: u64, size: u64) -> Result[u64, Error] {
-    if size > list.len(b) - at {
+fn body_cursor(b: Bytes) -> Result[bitpack.Cursor, Error] in b {
+    Ok(bitpack.cursor(b, 0, list.len(b)) ?=> |_| fields())
+}
+
+fn take_be[T: integer](mut r: bitpack.Cursor) -> Result[T, Error] {
+    Ok(bitpack.take_be(mut r) ?=> |_| fields())
+}
+
+fn skip_bytes(mut r: bitpack.Cursor, size: u64) -> Result[(), Error] {
+    let _ = bitpack.take_bytes(mut r, size) ?=> |_| fields()
+    Ok(())
+}
+
+fn cstring_end(b: Bytes, mut r: bitpack.Cursor) -> Result[u64, Error] {
+    let start = bitpack.position(r)
+    let Some(end) = std.list.find_byte(b, start, list.len(b), 0) else {
         return Error(fields())
     }
-    let begin = at
-    at += size
-    Ok(begin)
-}
-
-fn u16_at(b: Bytes, mut at: u64) -> Result[u16, Error] {
-    let begin = end_at(b, mut at, 2)?
-    Ok(list.word_be(b, begin))
-}
-
-fn u32_at(b: Bytes, mut at: u64) -> Result[u32, Error] {
-    let begin = end_at(b, mut at, 4)?
-    Ok(list.word_be(b, begin))
-}
-
-fn i32_at(b: Bytes, mut at: u64) -> Result[i32, Error] {
-    let bits = u32_at(b, mut at)?
-    Ok(int.truncate(bits))
-}
-
-fn cstring_end(b: Bytes, mut at: u64) -> Result[u64, Error] {
-    let Some(end) = std.list.find_byte(b, at, list.len(b), 0) else {
-        return Error(fields())
+    {
+        let raw = bitpack.take_bytes(mut r, end - start) ?=> |_| fields()
+        if !string.is_utf8(raw) {
+            return Error(fields())
+        }
     }
-    if !string.is_utf8(list.slice(b, at, end)) {
-        return Error(fields())
-    }
-    at = end + 1
+    let _: u8 = take_be(mut r)?
     Ok(end)
 }
 
@@ -334,8 +327,8 @@ fn text(b: Bytes) -> Result[String, Error] {
     }
 }
 
-fn consumed(b: Bytes, at: u64) -> Result[(), Error] {
-    if at == list.len(b) {
+fn consumed(b: Bytes, r: bitpack.Cursor) -> Result[(), Error] {
+    if bitpack.position(r) == list.len(b) {
         Ok(())
     } else {
         Error(fields())
@@ -343,11 +336,11 @@ fn consumed(b: Bytes, at: u64) -> Result[(), Error] {
 }
 
 fn parameter(mut p: Parameters, b: Bytes) -> Result[(), Error] {
-    let mut at: u64 = 0
-    let key_end = cstring_end(b, mut at)?
-    let start = at
-    let value_end = cstring_end(b, mut at)?
-    consumed(b, at)?
+    let mut r = body_cursor(b)?
+    let key_end = cstring_end(b, mut r)?
+    let start = bitpack.position(r)
+    let value_end = cstring_end(b, mut r)?
+    consumed(b, r)?
     if key_end == 0 || value_end - start > STARTUP_VALUE_LIMIT {
         return Error(fields())
     }
@@ -367,11 +360,11 @@ fn parameter(mut p: Parameters, b: Bytes) -> Result[(), Error] {
 }
 
 fn notify(b: Bytes) -> Result[(), Error] {
-    let mut at: u64 = 0
-    let _ = u32_at(b, mut at)?
-    let _ = cstring_end(b, mut at)?
-    let _ = cstring_end(b, mut at)?
-    consumed(b, at)
+    let mut r = body_cursor(b)?
+    let _: u32 = take_be(mut r)?
+    let _ = cstring_end(b, mut r)?
+    let _ = cstring_end(b, mut r)?
+    consumed(b, r)
 }
 
 fn receive(mut s: Session, mut buf: Bytes, expected: Bytes, until: Until) -> Result[u8,
@@ -390,8 +383,10 @@ fn receive(mut s: Session, mut buf: Bytes, expected: Bytes, until: Until) -> Res
 }
 
 fn ready(mut s: Session, b: Bytes) -> Result[(), Error] {
-    consumed(b, 1)?
-    let status: Transaction = match b[0] {
+    let mut r = body_cursor(b)?
+    let indicator: u8 = take_be(mut r)?
+    consumed(b, r)?
+    let status: Transaction = match indicator {
         b'I' => Idle,
         b'T' => InTransaction,
         b'E' => Failed,
@@ -410,30 +405,30 @@ fn sql_error(take e: SqlError) -> Error {
 }
 
 fn authentication_offer(b: Bytes) -> Result[bool, Error] {
-    let mut at: u64 = 0
-    let kind = i32_at(b, mut at)?
+    let mut r = body_cursor(b)?
+    let kind: i32 = take_be(mut r)?
     if kind != 10 {
         let method: AuthMethod = match kind {
             0 => {
-                consumed(b, at)?;
+                consumed(b, r)?;
                 Trust
             },
             3 => {
-                consumed(b, at)?;
+                consumed(b, r)?;
                 Cleartext
             },
             5 => {
-                let _ = end_at(b, mut at, 4)?;
-                consumed(b, at)?;
+                skip_bytes(mut r, 4)?;
+                consumed(b, r)?;
                 Md5
             },
             7 => {
-                consumed(b, at)?;
+                consumed(b, r)?;
                 Gss
             },
             8 => Gss,
             9 => {
-                consumed(b, at)?;
+                consumed(b, r)?;
                 Sspi
             },
             _ => Other(kind),
@@ -443,8 +438,8 @@ fn authentication_offer(b: Bytes) -> Result[bool, Error] {
     let mut base = false
     let mut plus = false
     loop {
-        let low = at
-        let high = cstring_end(b, mut at)?
+        let low = bitpack.position(r)
+        let high = cstring_end(b, mut r)?
         if low == high {
             break
         }
@@ -455,7 +450,7 @@ fn authentication_offer(b: Bytes) -> Result[bool, Error] {
             plus = true
         }
     }
-    consumed(b, at)?
+    consumed(b, r)?
     if !base && !plus {
         return Error(UnsupportedAuthentication(NoScram))
     }
@@ -466,12 +461,13 @@ fn auth_reply(mut s: Session, mut b: Bytes, kind: i32, until: Until) -> Result[(
     if receive(mut s, mut b, b"RE", until)? == b'E' {
         return startup_error(b)
     }
-    let mut at: u64 = 0
-    if i32_at(b, mut at)? != kind {
+    let mut r = body_cursor(b)?
+    let got: i32 = take_be(mut r)?
+    if got != kind {
         return Error(Protocol(AuthenticationOrder))
     }
     if kind == 0 {
-        consumed(b, at)?
+        consumed(b, r)?
     }
     Ok(())
 }
@@ -704,10 +700,15 @@ fn connect_with(net: Net, tls_trust: Trust, config: Config, mode: TlsMode) -> Re
 fn startup_ready(mut s: Session, mut b: Bytes, until: Until) -> Result[(), Error] waits {
     let mut tag = receive(mut s, mut b, b"KZE", until)?
     if tag == b'K' {
-        consumed(b, 8)?
-        // Protocol 3.0 sends a four-byte PID and four-byte cancellation key.
-        // Like other received backend bytes, BackendKeyData is recorded on tape.
-        s.backend = Some((list.word_be(b, 0), list.word_be(b, 4)))
+        {
+            let mut r = body_cursor(b)?
+            let pid: u32 = take_be(mut r)?
+            let key: u32 = take_be(mut r)?
+            consumed(b, r)?
+            // Protocol 3.0 sends a four-byte PID and four-byte cancellation key.
+            // Like other received backend bytes, BackendKeyData is recorded on tape.
+            s.backend = Some((pid, key))
+        }
         tag = receive(mut s, mut b, b"ZE", until)?
     }
     if tag == b'E' {
@@ -908,77 +909,74 @@ pub fn query(mut conn: Conn, sql: String, params: List[Param], clock: Clock, dea
 }
 
 fn parameter_description(b: Bytes, types: List[u32]) -> Result[(), Error] {
-    let mut at: u64 = 0
-    let count: u64 = int.widen(u16_at(b, mut at)?)
+    let mut r = body_cursor(b)?
+    let count_word: u16 = take_be(mut r)?
+    let count: u64 = int.widen(count_word)
     if count != list.len(types) {
         return Error(fields())
     }
     for expected in types {
-        let actual = u32_at(b, mut at)?
+        let actual: u32 = take_be(mut r)?
         if actual == 0 || expected != 0 && actual != expected {
             return Error(fields())
         }
     }
-    consumed(b, at)
+    consumed(b, r)
 }
 
 fn row_description(b: Bytes) -> Result[List[u32], Error] {
-    let mut at: u64 = 0
-    let count: u64 = int.widen(u16_at(b, mut at)?)
-    if count > FIELD_LIMIT || count * 19 > list.len(b) - at {
+    let mut r = body_cursor(b)?
+    let count_word: u16 = take_be(mut r)?
+    let count: u64 = int.widen(count_word)
+    if count > FIELD_LIMIT || count * 19 > list.len(b) - bitpack.position(r) {
         return Error(fields())
     }
     let mut columns: List[u32] = list.with_capacity(count)
     for _ in 0u64 .. count {
-        let _ = cstring_end(b, mut at)?
-        let _ = end_at(b, mut at, 6)?
-        let oid = u32_at(b, mut at)?
-        let _ = end_at(b, mut at, 6)?
-        let format = u16_at(b, mut at)?
+        let _ = cstring_end(b, mut r)?
+        skip_bytes(mut r, 6)?
+        let oid: u32 = take_be(mut r)?
+        skip_bytes(mut r, 6)?
+        let format: u16 = take_be(mut r)?
         if oid == 0 || format != 0 {
             return Error(fields())
         }
         list.push(mut columns, oid)
     }
-    consumed(b, at)?
+    consumed(b, r)?
     Ok(take columns)
 }
 
 fn decode_value(oid: u32, b: Bytes) -> Result[Value, Error] {
-    let n = list.len(b)
+    let mut r = body_cursor(b)?
     match oid {
         16 => {
-            if n != 1 || b[0] > 1 {
+            let byte: u8 = take_be(mut r)?
+            consumed(b, r)?
+            if byte > 1 {
                 return Error(fields())
             }
-            Ok(Bool(b[0] == 1))
+            Ok(Bool(byte == 1))
         },
         21 => {
-            if n != 2 {
-                return Error(fields())
-            }
-            let bits: u16 = list.word_be(b, 0)
-            Ok(Int2(int.truncate(bits)))
+            let value: i16 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Int2(value))
         },
         23 => {
-            if n != 4 {
-                return Error(fields())
-            }
-            let bits: u32 = list.word_be(b, 0)
-            Ok(Int4(int.truncate(bits)))
+            let value: i32 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Int4(value))
         },
         20 => {
-            if n != 8 {
-                return Error(fields())
-            }
-            let bits: u64 = list.word_be(b, 0)
-            Ok(Int8(int.truncate(bits)))
+            let value: i64 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Int8(value))
         },
         701 => {
-            if n != 8 {
-                return Error(fields())
-            }
-            Ok(Float8(float.from_bits64(list.word_be(b, 0))))
+            let bits: u64 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Float8(float.from_bits64(bits)))
         },
         17 => Ok(Bytea),
         _ => {
@@ -995,17 +993,18 @@ fn decode_value(oid: u32, b: Bytes) -> Result[Value, Error] {
 }
 
 fn decode_row(mut current: Row, columns: List[u32]) -> Result[(), Error] {
-    let mut at: u64 = 0
-    let n: u64 = int.widen(u16_at(current.body, mut at)?)
-    if n != list.len(columns) || n * 4 > list.len(current.body) - at {
+    let mut r = body_cursor(current.body)?
+    let count_word: u16 = take_be(mut r)?
+    let n: u64 = int.widen(count_word)
+    if n != list.len(columns) || n * 4 > list.len(current.body) - bitpack.position(r) {
         return Error(fields())
     }
     if n > list.capacity(current.cells) {
         current.cells = list.with_capacity(n)
     }
     for oid in columns {
-        let size = i32_at(current.body, mut at)?
-        let low = at
+        let size: i32 = take_be(mut r)?
+        let low = bitpack.position(r)
         let value: Value = if size == -1 {
             Null
         } else {
@@ -1013,12 +1012,12 @@ fn decode_row(mut current: Row, columns: List[u32]) -> Result[(), Error] {
                 return Error(fields())
             }
             let length: u64 = int.narrow(size)
-            let _ = end_at(current.body, mut at, length)?
-            decode_value(oid, list.slice(current.body, low, at))?
+            let raw = bitpack.take_bytes(mut r, length) ?=> |_| fields()
+            decode_value(oid, raw)?
         }
-        list.push(mut current.cells, Cell(field: Field(oid, value), low, high: at))
+        list.push(mut current.cells, Cell(field: Field(oid, value), low, high: bitpack.position(r)))
     }
-    consumed(current.body, at)
+    consumed(current.body, r)
 }
 
 pub fn field(r: Row, index: u64) -> Option[Field] {
@@ -1049,9 +1048,9 @@ pub fn row(rows: Rows) -> Option[View[Row]] in rows {
 }
 
 fn command_count(b: Bytes) -> Result[i64, Error] {
-    let mut at: u64 = 0
-    let end = cstring_end(b, mut at)?
-    consumed(b, at)?
+    let mut r = body_cursor(b)?
+    let end = cstring_end(b, mut r)?
+    consumed(b, r)?
     if end == 0 {
         return Error(fields())
     }

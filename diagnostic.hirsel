@@ -11,13 +11,12 @@ pub type SqlError {
 }
 
 fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
-    let mut at: u64 = 0
+    let mut r = body_cursor(b)?
     let mut d = SqlError(sqlstate: string.from(""), severity: string.from(""), message: string.from(
         ""), detail: None, constraint: None, table: None, column: None, hint: None, position: None)
     let mut seen: Inline[bool, 256] =[false; 256]
     loop {
-        let start = end_at(b, mut at, 1)?
-        let tag = b[start]
+        let tag: u8 = take_be(mut r)?
         if tag == 0 {
             break
         }
@@ -26,8 +25,8 @@ fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
             return Error(fields())
         }
         seen[index] = true
-        let low = at
-        let high = cstring_end(b, mut at)?
+        let low = bitpack.position(r)
+        let high = cstring_end(b, mut r)?
         let raw = list.slice(b, low, high)
         match tag {
             b'C' => {
@@ -79,7 +78,7 @@ fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
             _ => {},
         }
     }
-    consumed(b, at)?
+    consumed(b, r)?
     if !seen[int.widen(b'C')] || !seen[int.widen(b'M')] || !(seen[int.widen(b'V')] ||
         seen[int.widen(b'S')]) {
         return Error(fields())
