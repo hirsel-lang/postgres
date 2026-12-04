@@ -1,5 +1,13 @@
-type Script: key + send = StartupError | TruncatedFrame | ReadyDeadline | FatalDuringSync
-    | CommaHost | SelectAnswer | ParameterDiagnostics | FlightFusion | BulkRows
+type Script: key + send =
+    StartupError
+    | TruncatedFrame
+    | ReadyDeadline
+    | FatalDuringSync
+    | CommaHost
+    | SelectAnswer
+    | ParameterDiagnostics
+    | FlightFusion
+    | BulkRows
 
 type Link: send {
     port: Served[NetOp],
@@ -34,8 +42,8 @@ fn serve_link(take input: Link) waits {
     let mut addresses: List[Ip] = list.new()
     list.push(mut addresses, std.net.LOCALHOST_V4)
     std.sim.net.resolve_as(mut link, string.from(HOSTNAME), take addresses)
-    std.sim.net.handshake_as(mut link, string.from(HOSTNAME), Ok(Handshake(protocol: Some(0),
-        peer: (0, 0, 0, 0))))
+    std.sim.net.handshake_as(mut link, string.from(HOSTNAME),
+        Ok(Handshake(protocol: Some(0), peer: (0, 0, 0, 0))))
     let _ = std.sim.net.serve(tasks, network, link, mut plan, clock, take port)
 }
 
@@ -324,8 +332,9 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
         string.from(HOSTNAME)
     }
     let config = postgres.Config(host: take hostname, port: address.port, user: string.from("user"),
-        database: string.from("postgres"), password: result.unwrap(secret.seal(take password,
-        "tls_send(postgres.test)")), random: provide.random(0), clock: clock, deadline: DEADLINE)
+        database: string.from("postgres"),
+        password: result.unwrap(secret.seal(take password, "tls_send(postgres.test)")),
+        random: provide.random(0), clock: clock, deadline: DEADLINE)
     let opened = postgres.connect(net, System, config)
     match script {
         StartupError => match take opened {
@@ -421,8 +430,9 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             } else {
                 fail("failed Bind must recover through Sync")
             }
-            if result.unwrap(postgres.execute(mut conn, "UPDATE items SET n = 10", list.new(),
-                clock, deadline)) != 1 {
+            if result.unwrap(
+                postgres.execute(mut conn, "UPDATE items SET n = 10", list.new(), clock,
+                deadline)) != 1 {
                 fail("NoData exchange must recover the update count")
             }
             result.unwrap(postgres.close(take conn, clock, deadline))
@@ -469,11 +479,11 @@ fn simulate(tasks: Tasks, seed: u64, script: Script, own_deadline: bool) waits {
     let plan = std.sim.world.detach(mut world)
     let timer = task.spawn(tasks, bytes 65536, take world, drive_clock)
     let (net, port) = provide.net(bytes 4096)
-    let link = task.spawn(tasks, bytes 4194304, Link(port: take port, clock: clock, plan: take plan,
-        tasks, network: net), serve_link)
+    let link = task.spawn(tasks, bytes 4194304,
+        Link(port: take port, clock: clock, plan: take plan, tasks, network: net), serve_link)
     let (listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 1))
-    let server = task.spawn(tasks, bytes 262144, Peer(listener: take listener, script: script,
-        own_deadline: own_deadline), peer)
+    let server = task.spawn(tasks, bytes 262144,
+        Peer(listener: take listener, script: script, own_deadline: own_deadline), peer)
     client(net, address, clock, script, own_deadline)
     result.unwrap(task.join(take server))
     result.unwrap(task.join(take link))

@@ -15,40 +15,22 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  HIRSEL_VERSION: v0.4.2-pre
-
 jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+    with:
+      package-allow: '{".":"Net,Random,Secret"}'
+
   laws:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            sha256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install the pinned Hirsel toolchain
-        env:
-          TARGET: ${{ matrix.target }}
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          set -eu
-          asset="hirsel-$HIRSEL_VERSION-$TARGET.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$asset" \
-            -o "$RUNNER_TEMP/$asset"
-          printf '%s  %s\n' "$SHA256" "$RUNNER_TEMP/$asset" | shasum -a 256 -c -
-          prefix="$RUNNER_TEMP/hirsel"
-          mkdir "$prefix"
-          tar -xzf "$RUNNER_TEMP/$asset" -C "$prefix"
-          test -x "$prefix/hirsel"
-          echo "$prefix" >> "$GITHUB_PATH"
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - name: Fetch locked dependencies
+        run: hirsel fetch . --locked
       - name: Check formatting, package and authority
         run: |
           hirsel fmt --check .

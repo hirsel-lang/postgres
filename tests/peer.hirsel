@@ -59,8 +59,8 @@ fn sql_failure(e: SqlError) -> bool {
 
 fn reuse_law(mut conn: Conn, clock: Clock, deadline: u64) -> bool waits {
     let no_params: List[Param] = list.new()
-    let mut cursor = result.unwrap(query(mut conn, "SELECT 1 / x FROM inputs", no_params, clock,
-        deadline))
+    let mut cursor = result.unwrap(
+        query(mut conn, "SELECT 1 / x FROM inputs", no_params, clock, deadline))
     if !result.unwrap(next(mut cursor)) || !integer_row(cursor, 7) {
         return false
     }
@@ -76,8 +76,8 @@ fn reuse_law(mut conn: Conn, clock: Clock, deadline: u64) -> bool waits {
         return false
     }
     let mut following = result.unwrap(query(mut conn, "SELECT 42", no_params, clock, deadline))
-    if !result.unwrap(next(mut following)) || !integer_row(following, 42) || result.unwrap(next(
-        mut following)) {
+    if !result.unwrap(next(mut following)) || !integer_row(following, 42) || result.unwrap(
+        next(mut following)) {
         return false
     }
     conn = finish(take following)
@@ -117,8 +117,8 @@ fn reuse_law(mut conn: Conn, clock: Clock, deadline: u64) -> bool waits {
     if let Some(Failed) = transaction(conn) {} else {
         return false
     }
-    let _ = result.unwrap(execute(mut conn, "ROLLBACK TO SAVEPOINT recover", no_params, clock,
-        deadline))
+    let _ = result.unwrap(
+        execute(mut conn, "ROLLBACK TO SAVEPOINT recover", no_params, clock, deadline))
     if let Some(InTransaction) = transaction(conn) {} else {
         return false
     }
@@ -146,8 +146,8 @@ fn cancel_law(n: Net, clock: Clock, mut conn: Conn) -> bool waits {
     // A cancel that reaches the server before Execute cannot cancel this query.
     // Its successful send must still retire the connection when the query ends.
     result.unwrap(cancel(n, take token, clock, host.mono_ns(clock) + 5000000000u64))
-    if !result.unwrap(next(mut cursor)) || !integer_row(cursor, 42) || result.unwrap(next(
-        mut cursor)) {
+    if !result.unwrap(next(mut cursor)) || !integer_row(cursor, 42) || result.unwrap(
+        next(mut cursor)) {
         return false
     }
     conn = finish(take cursor)

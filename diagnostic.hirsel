@@ -12,9 +12,10 @@ pub type SqlError {
 
 fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
     let mut r = body_cursor(b)?
-    let mut d = SqlError(sqlstate: string.from(""), severity: string.from(""), message: string.from(
-        ""), detail: None, constraint: None, table: None, column: None, hint: None, position: None)
-    let mut seen: Inline[bool, 256] =[false; 256]
+    let mut d = SqlError(sqlstate: string.from(""), severity: string.from(""),
+        message: string.from(""), detail: None, constraint: None, table: None, column: None,
+        hint: None, position: None)
+    let mut seen: Inline[bool, 256] = [false; 256]
     loop {
         let tag: u8 = take_be(mut r)?
         if tag == 0 {
