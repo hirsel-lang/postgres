@@ -5,43 +5,22 @@ on:
     branches: [main]
     tags: ['v*']
   schedule:
-    - cron: '37 5 * * *'
+    - cron: '5 3 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: laws-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-allow: '{".":"Net,Random,Secret"}'
-
   laws:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Fetch locked dependencies
-        run: hirsel fetch . --locked
-      - name: Check formatting, package and authority
-        run: |
-          hirsel fmt --check .
-          hirsel check . --frozen
-          hirsel audit . --frozen
-      - name: Run package laws
-        run: |
-          for backend in cranelift llvm; do
-            hirsel test . --locked --rerun --test-timeout 300 --backend "$backend" -j 2
-          done
-      - name: Check client against scripted TLS peer
-        run: python3 tests/scripted_peer.py
-      - name: Pack content
-        run: hirsel pack . --frozen -o "$RUNNER_TEMP/postgres.hpkg"
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
+    with:
+      allow: '{".":"Net,Random,Secret"}'
+      checks: |
+        # The client against a scripted TLS peer.
+        python3 tests/scripted_peer.py
+        hirsel pack . --frozen -o "$RUNNER_TEMP/postgres.hpkg"
