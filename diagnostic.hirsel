@@ -1,3 +1,5 @@
+//! PostgreSQL wire-protocol client with TLS, parameterized queries, and streaming result rows.
+
 pub type SqlError {
     sqlstate: String,
     severity: String,
@@ -12,9 +14,17 @@ pub type SqlError {
 
 fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
     let mut r = body_cursor(b)?
-    let mut d = SqlError(sqlstate: string.from(""), severity: string.from(""),
-        message: string.from(""), detail: None, constraint: None, table: None, column: None,
-        hint: None, position: None)
+    let mut d = SqlError(
+        sqlstate: string.from(""),
+        severity: string.from(""),
+        message: string.from(""),
+        detail: None,
+        constraint: None,
+        table: None,
+        column: None,
+        hint: None,
+        position: None,
+    )
     let mut seen: Inline[bool, 256] = [false; 256]
     loop {
         let tag: u8 = take_be(mut r)?
@@ -80,8 +90,9 @@ fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
         }
     }
     consumed(b, r)?
-    if !seen[int.widen(b'C')] || !seen[int.widen(b'M')] || !(seen[int.widen(b'V')] ||
-        seen[int.widen(b'S')]) {
+    if !seen[int.widen(b'C')]
+        || !seen[int.widen(b'M')]
+        || !(seen[int.widen(b'V')] || seen[int.widen(b'S')]) {
         return Error(fields())
     }
     Ok(take d)
