@@ -1,13 +1,14 @@
-// Appended to the client module by the scripted peer test. One fixed nonce
+// Compiled in the client module for the scripted peer test. One fixed nonce
 // makes the backend transcript reproducible. Drivers normally use host.random.
 fn scripted_connection(
     n: Net,
     clock: Clock,
     password: Secret[Bytes],
     mode: TlsMode,
+    port: u16,
 ) -> Result[Conn, Error] waits {
     let until = At(clock, host.mono_ns(clock) + 5000000000u64)
-    let address = Addr(ip: V4(127, 0, 0, 1), port: 12345u16)
+    let address = Addr(ip: V4(127, 0, 0, 1), port)
     let socket = match host.connect(n, address, until) {
         Ok(take handle) => take handle,
         Error(e) => return Error(transport(e)),
@@ -180,7 +181,8 @@ pub fn main(
     } else {
         Direct
     }
-    let outcome = scripted_connection(n, clock, password, mode)
+    let port: u16 = result.unwrap(int.parse(option.unwrap(args.get(arguments, 1))))
+    let outcome = scripted_connection(n, clock, password, mode, port)
     if equal(name, b"reuse")
         || equal(name, b"short-row")
         || equal(name, b"trailing")

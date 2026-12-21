@@ -1,0 +1,44 @@
+fn source(d: Dir, path: String) -> String waits {
+    let mut text = string.new()
+    result.unwrap(std.file.read_string_bounded(d, mut text, path, 1048576))
+    take text
+}
+
+pub fn main(repo: Dir, target: Dir) -> Result[(), Exit] waits {
+    let root = host.read_only(repo)
+    let manifest = source(root, "hirsel.hdata")
+    let Some((before, after)) = string.split_once(manifest, "sources: [") else {
+        fail("missing client sources")
+    }
+    let test = "\(before)sources: [(\"tests/peer.hirsel\", \"postgres\"),\(after)"
+    result.unwrap(std.file.write(target, "hirsel.hdata", string.as_bytes(test)))
+    result.unwrap(std.dir.create_dir(target, "tests"))
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(root, mut entries, None))
+    for entry in entries {
+        let File = entry.kind else {
+            continue
+        }
+        if (string.ends_with(entry.name, ".hirsel") || entry.name == "hirsel.lock") {
+            result
+                .unwrap(std.file.write(
+                target,
+                entry.name,
+                string.as_bytes(source(root, entry.name)),
+            ))
+        }
+    }
+    let peer = source(root, "tests/peer.hirsel")
+    result.unwrap(std.file.write(target, "tests/peer.hirsel", string.as_bytes(peer)))
+    let from = result.unwrap(std.dir.narrow(root, "vendor"))
+    let to = result.unwrap(std.dir.create_dir_all(target, "vendor"))
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let _ = result
+        .unwrap(std.dir.copy_tree(
+        from,
+        to,
+        std.dir.CopyLimits(entries: 64, bytes: 33554432),
+        mut scratch,
+    ))
+    Ok(())
+}

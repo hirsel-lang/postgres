@@ -4,7 +4,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
-import shutil
 import socket
 import ssl
 import struct
@@ -246,13 +245,6 @@ def check_direct(compiler, directory):
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(15)
         port = listener.getsockname()[1]
-        source = directory / "peer.hirsel"
-        source.write_text((ROOT / "tests" / "peer.hirsel").read_text().replace("12345", str(port)))
-        manifest = (ROOT / "hirsel.hdata").read_text().replace(
-            '("exchange.hirsel", "postgres"),',
-            '("exchange.hirsel", "postgres"), ("peer.hirsel", "postgres"),',
-        )
-        (directory / "hirsel.hdata").write_text(manifest)
         exe = directory / "postgres-peer"
         subprocess.run(
             [compiler, "build", ".", "--entry", "hirsel.ai/postgres@1/postgres/main",
@@ -266,18 +258,21 @@ def check_direct(compiler, directory):
         with ThreadPoolExecutor(max_workers=1) as threads:
             result = threads.submit(serve, listener)
             for name in CASES:
-                subprocess.run([exe, name], cwd=directory, env=env, check=True, timeout=15)
+                subprocess.run([exe, name, str(port)], cwd=directory, env=env, check=True, timeout=15)
             result.result()
 
 
 def main():
     compiler = os.environ.get("HIRSEL", "hirsel")
-    with tempfile.TemporaryDirectory(prefix="postgres-peer-") as work:
+    stage = ROOT / "tests" / "stage"
+    with tempfile.TemporaryDirectory(dir=stage, prefix="postgres-peer-") as work:
         directory = Path(work)
-        shutil.copytree(ROOT / "vendor", directory / "vendor")
-        shutil.copyfile(ROOT / "hirsel.lock", directory / "hirsel.lock")
-        for source in ROOT.glob("*.hirsel"):
-            shutil.copyfile(source, directory / source.name)
+        helper = directory / "prepare-peer"
+        subprocess.run(
+            [compiler, "build", ".", "--frozen", "--dir", ".", "--dir", directory.relative_to(ROOT),
+             "-o", helper.relative_to(stage)], cwd=stage, check=True,
+        )
+        subprocess.run([helper], cwd=ROOT, check=True)
         check_direct(compiler, directory)
         print(f"direct: {len(CASES)} scripted peer cases passed")
 
