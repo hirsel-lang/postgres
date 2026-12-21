@@ -14,7 +14,6 @@ and connection behavior of a native client. Its certificate and password
 are test fixtures.
 
 ```sh
-hirsel test . --locked --backend cranelift -j 2
-hirsel test . --locked --backend llvm -j 2
+hirsel test . --all --frozen --grant Tasks --grant Env -j 2
 python3 tests/scripted_peer.py
 ```

@@ -1,9 +1,10 @@
 name: Package laws
+
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
-    tags: ['v*']
   schedule:
     - cron: '5 3 * * *'
   workflow_dispatch:
@@ -17,10 +18,19 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{".":"Net,Random,Secret"}'
+      tests: |-
+        . --grant Tasks --grant Env
+      required: |-
+        hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
+      floors: '{". --grant Tasks --grant Env":11}'
+      corpus: |-
+        . --grant Tasks --grant Env --exact hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
+      corpus-required: |-
+        hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
+      corpus-floors: '{". --grant Tasks --grant Env --exact hirsel.ai/postgres@1/sim_tests/error_response_field_precedence":1}'
       checks: |
         # The client against a scripted TLS peer.
         python3 tests/scripted_peer.py
-        hirsel pack . --frozen -o "$RUNNER_TEMP/postgres.hpkg"
+        hirsel pack . --frozen -o postgres.hpkg

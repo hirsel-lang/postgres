@@ -1,5 +1,7 @@
 type Script: key + send =
     StartupError
+    | PositionOverflow
+    | RichDiagnostic
     | TruncatedFrame
     | ReadyDeadline
     | FatalDuringSync
@@ -160,6 +162,16 @@ fn peer(take input: Peer) waits {
         b"\x00\x00\x00\x3a\x00\x03\x00\x00user\0user\0database\0postgres\0client_encoding\0UTF8\0\0",
     )
     match script {
+        RichDiagnostic => send_frame(
+            mut writer,
+            b'E',
+            b"VFATAL\0SGRAVE\0C23505\0Mduplicate key\0Hretry\0nusers_pk\0tusers\0cid\0P4294967295\0Zfuture\0\0",
+        ),
+        PositionOverflow => send_frame(
+            mut writer,
+            b'E',
+            b"VFATAL\0C23505\0Mduplicate key\0P4294967296\0\0",
+        ),
         StartupError => {
             // §§53.2.1, 53.7, 53.8 and Appendix A. A startup refusal can
             // precede authentication. Field V is the unlocalized severity.
@@ -381,6 +393,25 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
     )
     let opened = postgres.connect(net, System, config)
     match script {
+        RichDiagnostic => match take opened {
+            Error(Fatal(e)) => {
+                assert(
+                    e.severity == "FATAL" && e.sqlstate == "23505" && e.message == "duplicate key",
+                )
+                assert(
+                    e.hint == Some("retry")
+                        && e.constraint == Some("users_pk")
+                        && e.table == Some("users")
+                        && e.column == Some("id")
+                        && e.position == Some(4294967295),
+                )
+            },
+            _ => fail("ErrorResponse field order"),
+        },
+        PositionOverflow => match take opened {
+            Error(Protocol(Fields)) => (),
+            _ => fail("ErrorResponse position overflow")
+        },
         StartupError => match take opened {
             Error(Fatal(e)) => {
                 if e.sqlstate != "3D000"
@@ -634,5 +665,12 @@ fn fused_flights(tasks: Tasks, e: Env) -> Result[(), ()] waits {
 @test
 fn bulk_rows_one_execute(tasks: Tasks, e: Env) -> Result[(), ()] waits {
     simulate(tasks, test_seed(e), BulkRows, false)
+    Ok(())
+}
+
+@test
+fn error_response_field_precedence(tasks: Tasks, e: Env) -> Result[(), ()] waits {
+    simulate(tasks, test_seed(e), RichDiagnostic, false)
+    simulate(tasks, test_seed(e), PositionOverflow, false)
     Ok(())
 }

@@ -3,7 +3,7 @@
 fn scripted_connection(
     n: Net,
     clock: Clock,
-    password: Secret,
+    password: Secret[Bytes],
     mode: TlsMode,
 ) -> Result[Conn, Error] waits {
     let until = At(clock, host.mono_ns(clock) + 5000000000u64)
@@ -167,7 +167,12 @@ fn cancel_law(n: Net, clock: Clock, mut conn: Conn) -> bool waits {
     false
 }
 
-pub fn main(n: Net, clock: Clock, password: Secret, arguments: Args) -> Result[(), Exit] waits {
+pub fn main(
+    n: Net,
+    clock: Clock,
+    password: Secret[Bytes],
+    arguments: Args,
+) -> Result[(), Exit] waits {
     let scenario = option.unwrap(args.get(arguments, 0))
     let name = string.as_bytes(scenario)
     let mode: TlsMode = if equal(name, b"ssl-refused") || equal(name, b"ssl-extra") {

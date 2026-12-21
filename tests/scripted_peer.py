@@ -242,23 +242,23 @@ def serve(listener):
                         ended(peer)
 
 
-def check_backend(compiler, backend, directory):
+def check_direct(compiler, directory):
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(15)
         port = listener.getsockname()[1]
         source = directory / "peer.hirsel"
         source.write_text((ROOT / "tests" / "peer.hirsel").read_text().replace("12345", str(port)))
-        manifest = (ROOT / "hirsel.hcfg").read_text().replace(
+        manifest = (ROOT / "hirsel.hdata").read_text().replace(
             '("exchange.hirsel", "postgres"),',
             '("exchange.hirsel", "postgres"), ("peer.hirsel", "postgres"),',
         )
-        (directory / "hirsel.hcfg").write_text(manifest)
+        (directory / "hirsel.hdata").write_text(manifest)
         exe = directory / "postgres-peer"
         subprocess.run(
             [compiler, "build", ".", "--entry", "hirsel.ai/postgres@1/postgres/main",
-             "--backend", backend, "--set", "build.root_limit=1048576", "--grant", "Clock",
+             "--frozen", "--set", "build.root_limit=1048576", "--grant", "Clock",
              "--grant", f"Net=Connect 127.0.0.1/32 {port}-{port};Tls alpha.test {port}-{port} System",
-             "--grant", "Secret:password=env:HIRSEL_SCRAM_PASSWORD to alpha.test", "-o", str(exe)],
+             "--grant", "Secret:password=env:HIRSEL_SCRAM_PASSWORD to alpha.test", "-o", exe.name],
             cwd=directory, check=True,
         )
         env = os.environ | {"SSL_CERT_FILE": str(CERTS / "ca.pem"), "HIRSEL_SCRAM_PASSWORD": "pencil"}
@@ -274,11 +274,12 @@ def main():
     compiler = os.environ.get("HIRSEL", "hirsel")
     with tempfile.TemporaryDirectory(prefix="postgres-peer-") as work:
         directory = Path(work)
+        shutil.copytree(ROOT / "vendor", directory / "vendor")
+        shutil.copyfile(ROOT / "hirsel.lock", directory / "hirsel.lock")
         for source in ROOT.glob("*.hirsel"):
             shutil.copyfile(source, directory / source.name)
-        for backend in ("cranelift", "llvm"):
-            check_backend(compiler, backend, directory)
-            print(f"{backend}: {len(CASES)} scripted peer cases passed")
+        check_direct(compiler, directory)
+        print(f"direct: {len(CASES)} scripted peer cases passed")
 
 
 if __name__ == "__main__":

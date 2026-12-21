@@ -26,7 +26,7 @@ pub type Config {
     port: u16,
     user: String,
     database: String,
-    password: Secret,
+    password: Secret[Bytes],
     random: Random,
     clock: Clock,
     /// Absolute monotonic deadline for connection and authentication.
@@ -112,7 +112,7 @@ type CancelTarget: send {
 pub opaque type CancelToken: send {
     target: CancelTarget,
     pid: u32,
-    key: Secret
+    key: Secret[Bytes]
 }
 
 type Session {
@@ -490,7 +490,7 @@ fn auth_reply(mut s: Session, mut b: Bytes, kind: i32, until: Until) -> Result[(
 fn authenticate(
     mut s: Session,
     mut b: Bytes,
-    password: Secret,
+    password: Secret[Bytes],
     nonce: Bytes,
     until: Until,
 ) -> Result[(), Error] waits {
@@ -684,7 +684,7 @@ fn login(
     take session: Session,
     user: String,
     database: String,
-    password: Secret,
+    password: Secret[Bytes],
     nonce: Bytes,
     until: Until,
 ) -> Result[Conn, Error] waits {
@@ -1247,7 +1247,7 @@ pub fn cancel(
     list.put_word_be(mut prefix, 80877102u32)
     list.put_word_be(mut prefix, pid)
     // The key follows the 12-byte prefix.
-    let mut keys: List[Secret] = list.with_capacity(1)
+    let mut keys: List[Secret[Bytes]] = list.with_capacity(1)
     list.push(mut keys, secret.share(key))
     let mut marks: List[u64] = list.with_capacity(4)
     list.push(mut marks, 12)
@@ -1256,7 +1256,7 @@ pub fn cancel(
     list.push(mut marks, 0)
     match tls.send_secret(mut output, prefix, keys, marks, until) {
         Ok(()) => {},
-        Error(e) => return Error(transport(e)),
+        Error(e) => return Error(transport(e.cause)),
     }
     let mut input = take reader
     let mut reply: Bytes = list.with_capacity(1)
