@@ -250,10 +250,11 @@ def check_direct(compiler, directory):
             [compiler, "build", ".", "--entry", "hirsel.ai/postgres@1/postgres/main",
              "--frozen", "--set", "build.root_limit=1048576", "--grant", "Clock",
              "--grant", f"Net=Connect 127.0.0.1/32 {port}-{port};Tls alpha.test {port}-{port} System",
-             "--grant", "Secret:password=env:HIRSEL_SCRAM_PASSWORD to alpha.test", "-o", exe.name],
+             "--grant", "Secret:password=file:password.key tls_send(alpha.test)", "-o", exe.name],
             cwd=directory, check=True,
         )
-        env = os.environ | {"SSL_CERT_FILE": str(CERTS / "ca.pem"), "HIRSEL_SCRAM_PASSWORD": "pencil"}
+        (directory / "password.key").write_text("pencil")
+        env = os.environ | {"SSL_CERT_FILE": str(CERTS / "ca.pem")}
         env.pop("SSL_CERT_DIR", None)
         with ThreadPoolExecutor(max_workers=1) as threads:
             result = threads.submit(serve, listener)
