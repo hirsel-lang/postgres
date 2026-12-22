@@ -268,6 +268,53 @@ fn transaction_boundaries(n: Net, c: Clock) waits {
     let _ = run(mut other, c, "COMMIT")
 }
 
+/// PostgreSQL ends a failed transaction by rolling back, whatever was asked,
+/// and calls that a success. Another connection says what was saved.
+@test
+fn commit_of_a_failed_transaction_is_an_error(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let mut other = open(n, c)
+    let _ = run(mut other, c, "DROP TABLE IF EXISTS unsaved")
+    let _ = run(mut other, c, "CREATE TABLE unsaved (id int4)")
+    let count = "SELECT count(*)::text FROM unsaved"
+    for sql in [
+        "COMMIT",
+        "commit work",
+        "END",
+        "COMMIT AND CHAIN",
+        "PREPARE TRANSACTION 'unsaved'",
+        "\t/* rollback /* nested */ */ -- rollback\n ; Commit Transaction",
+    ] {
+        fail_transaction(mut conn, c)
+        match postgres.execute(mut conn, sql, list.new(), c, soon(c)) {
+            Error(RolledBack) => {},
+            _ => fail("\(sql) saved nothing and must be an error"),
+        }
+        if sql == "COMMIT AND CHAIN" {
+            assert(!is_idle(conn) && !is_failed(conn))
+            let _ = run(mut conn, c, "ROLLBACK")
+        }
+        assert(is_idle(conn) && ask(mut other, c, count) == "0")
+    }
+    fail_transaction(mut conn, c)
+    let mut rows = result.unwrap(postgres.query(mut conn, "COMMIT", list.new(), c, soon(c)))
+    match postgres.next(mut rows) {
+        Error(RolledBack) => {},
+        _ => fail("a cursor must report the lost commit too"),
+    }
+    conn = postgres.finish(take rows)
+    assert(is_idle(conn))
+    for sql in ["ROLLBACK", "abort", "/* commit */ rollback work"] {
+        fail_transaction(mut conn, c)
+        assert(run(mut conn, c, sql) == 0 && is_idle(conn))
+    }
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "INSERT INTO unsaved VALUES (2)")
+    let _ = run(mut conn, c, "COMMIT")
+    assert(ask(mut other, c, count) == "1")
+    let _ = run(mut other, c, "DROP TABLE unsaved")
+}
+
 /// PostgreSQL can fail a statement after rows have reached the client.
 @test
 fn server_error_after_rows(n: Net, c: Clock) waits {

@@ -44,13 +44,14 @@ jobs:
         local/postgres_live@1/laws/known_dataset_streams_in_order
         local/postgres_live@1/laws/large_values_and_limits
         local/postgres_live@1/laws/transaction_boundaries
+        local/postgres_live@1/laws/commit_of_a_failed_transaction_is_an_error
         local/postgres_live@1/laws/server_error_after_rows
         local/postgres_live@1/laws/cancellation_stops_the_statement
         local/postgres_live@1/laws/connection_lost_during_commit_is_unknown
         local/postgres_live@1/laws/terminated_statement_is_fatal
         local/postgres_live@1/laws/starttls_and_wrong_password
         local/postgres_live@1/laws/asynchronous_messages_between_rows
-      floors: '{". --grant Tasks --grant Env":12,"tests/live --grant Net --grant Clock --grant Tasks":10}'
+      floors: '{". --grant Tasks --grant Env":12,"tests/live --grant Net --grant Clock --grant Tasks":11}'
       setup: |
         # PostgreSQL 17.12 for tests/live, reachable only from this host.
         docker network create --internal --subnet 10.231.77.0/29 postgres-live

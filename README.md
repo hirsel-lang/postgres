@@ -21,8 +21,8 @@ query, where `pgbench -M extended` takes one.
 
 If the connection ends after a statement was sent and before its result
 arrived, the error is `OutcomeUnknown`. The server may have committed it.
-PostgreSQL answers `COMMIT` in a failed transaction by rolling back, and
-`execute` returns `Ok(0)`. Check `transaction(conn)` before committing.
+PostgreSQL answers `COMMIT` in a failed transaction by rolling back. That is
+the error `RolledBack`: nothing was saved, and the connection stays usable.
 
 ```sh
 hirsel test . --all --frozen --grant Tasks --grant Env -j 2

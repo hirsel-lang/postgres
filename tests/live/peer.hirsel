@@ -142,6 +142,13 @@ fn is_failed(conn: postgres.Conn) -> bool {
     }
 }
 
+// A row is inserted before the failure, so a real commit would show it.
+fn fail_transaction(mut conn: postgres.Conn, c: Clock) waits {
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "INSERT INTO unsaved VALUES (1)")
+    assert(refused(mut conn, c, "SELECT 1/0") == "22012" && is_failed(conn))
+}
+
 // Wait on the server until backend `pid` blocks on `event`.
 fn await_backend(mut conn: postgres.Conn, c: Clock, pid: String, event: String) waits {
     let _ = run(

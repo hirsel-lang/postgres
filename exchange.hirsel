@@ -106,6 +106,9 @@ fn end_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
     }
     ready(mut s, rows.row.body)?
     rows.phase = Complete
+    if rows.rolled_back {
+        return Error(RolledBack)
+    }
     Ok(false)
 }
 
@@ -131,6 +134,7 @@ fn advance(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
             b'E' => return drain_error(mut rows, mut s, synced),
             b'C' => {
                 rows.affected = command_count(rows.row.body)?
+                rows.rolled_back = !rows.asks_rollback && equal(rows.row.body, b"ROLLBACK\0")
                 return end_exchange(mut rows, mut s)
             },
             _ => return end_exchange(mut rows, mut s),
@@ -155,6 +159,9 @@ pub fn next(mut rows: Rows) -> Result[bool, Error] waits {
             rows.live = Some(take s)
         },
         Error(Sql(_)) => {
+            rows.live = Some(take s)
+        },
+        Error(RolledBack) => {
             rows.live = Some(take s)
         },
         _ => {
