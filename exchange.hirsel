@@ -1,20 +1,5 @@
-// Execute with max_rows 0 runs the portal to completion in one round trip.
-// The cursor still decodes one DataRow at a time from the stream, so the
-// row body limit and the transport's flow control bound its memory, and a
-// cursor finished early retires the connection rather than resuming it.
-fn append_execute(mut b: Bytes) {
-    start_frame(mut b, b'E', string.byte_len(PORTAL) + 5)
-    put_string(mut b, PORTAL)
-    list.put_word_be(mut b, 0u32)
-}
-
-fn append_close(mut b: Bytes) {
-    start_frame(mut b, b'C', string.byte_len(PORTAL) + 2)
-    list.push(mut b, b'P')
-    put_string(mut b, PORTAL)
-}
-
-fn drain_error(mut rows: Rows, mut s: Session, synced: bool) -> Result[bool, Error] waits {
+// Read an ErrorResponse and the ReadyForQuery that ends its exchange.
+fn drain_error(mut rows: Rows, mut s: Session, synced: bool) -> Result[(), Error] waits {
     let until = rows.until
     let e = diagnostic(rows.row.body)?
     if is_fatal(e) {
@@ -46,63 +31,115 @@ fn lost(take e: Error) -> Error {
     }
 }
 
-fn start_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
-    let until = rows.until
-    // A named portal may survive error recovery. Close it before this Parse.
-    let parse = replace(mut rows.parse, list.new())
-    send(mut s.writer, parse, until)?
-    drop(take parse)
-    if s.portal_open && receive(mut s, mut rows.row.body, b"3E", until)? == b'E' {
-        return drain_error(mut rows, mut s, false)
+fn closed(mut rows: Rows, mut s: Session, count: u64) -> Result[(), Error] waits {
+    for _ in 0u64 .. count {
+        let _ = receive(mut s, mut rows.row.body, b"3", rows.until)?
     }
-    s.portal_open = false
+    Ok(())
+}
+
+// Parse and describe the statement. Flush keeps the server's locks until
+// Execute, so the described columns cannot change in between.
+fn prepare(mut rows: Rows, mut s: Session) -> Result[(), Error] waits {
+    let until = rows.until
+    let unwanted = replace(mut s.unwanted, list.new())
+    let mut packet: Bytes = list.with_capacity(
+        21 * list.len(unwanted)
+            + 64
+            + string.byte_len(rows.statement.sql)
+            + 4 * list.len(rows.statement.types),
+    )
+    put_closes(mut packet, unwanted)
+    put_parse(mut packet, rows.statement)
+    send(mut s.writer, packet, until)?
+    closed(mut rows, mut s, list.len(unwanted))?
+    if rows.statement.id != 0 {
+        // Until Describe succeeds. Closing a missing statement is no error.
+        list.push(mut s.unwanted, rows.statement.id)
+    }
     if receive(mut s, mut rows.row.body, b"1E", until)? == b'E'
         || receive(mut s, mut rows.row.body, b"tE", until)? == b'E' {
         return drain_error(mut rows, mut s, false)
     }
-    parameter_description(rows.row.body, rows.types)?
+    parameter_description(rows.row.body, rows.statement.types)?
     match receive(mut s, mut rows.row.body, b"TnE", until)? {
         b'T' => {
-            rows.columns = row_description(rows.row.body)?
-            rows.returns_rows = true
+            rows.statement.columns = row_description(rows.row.body)?
+            rows.statement.returns_rows = true
         },
         b'E' => return drain_error(mut rows, mut s, false),
         _ => {},
     }
-    let mut bind = replace(mut rows.bind, list.new())
-    bind_results(mut bind, rows.columns)
-    append_execute(mut bind)
-    let synced = !rows.returns_rows
-    if synced {
-        append_close(mut bind)
-        list.append(mut bind, b"S\x00\x00\x00\x04")
-    } else {
-        list.append(mut bind, b"H\x00\x00\x00\x04")
+    rows.statement.prepared = true
+    if rows.statement.id != 0 {
+        let _ = list.pop(mut s.unwanted)
     }
-    // In a transaction block, a Bind that fails still leaves its portal behind.
-    s.portal_open = true
-    send(mut s.writer, bind, until) ?=> |e| lost(take e)
-    drop(take bind)
+    Ok(())
+}
+
+// Bind, Execute and Sync in one flight, up to the answer to Bind. The unnamed
+// portal is replaced by the next Bind, so a failed one leaves nothing behind.
+fn bind(mut rows: Rows, mut s: Session) -> Result[(), Error] waits {
+    let until = rows.until
+    list.truncate(mut rows.args, rows.args_end)
+    finish_bind(mut rows.args, rows.statement.columns)
+    let size = 1 + name_size(rows.statement.id) + list.len(rows.args)
+    list.append(mut rows.args, b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04")
+    let unwanted = replace(mut s.unwanted, list.new())
+    let mut packet: Bytes = list.with_capacity(21 * list.len(unwanted) + 24)
+    put_closes(mut packet, unwanted)
+    start_frame(mut packet, b'B', size)
+    list.push(mut packet, 0)
+    put_name(mut packet, rows.statement.id)
+    send_both(mut s.writer, packet, rows.args, until) ?=> |e| lost(take e)
+    closed(mut rows, mut s, list.len(unwanted)) ?=> |e| lost(take e)
     if (receive(mut s, mut rows.row.body, b"2E", until) ?=> |e| lost(take e)) == b'E' {
-        return drain_error(mut rows, mut s, synced)
+        return drain_error(mut rows, mut s, true)
     }
-    Ok(false)
+    Ok(())
+}
+
+// The server refused a kept statement because the schema changed or the
+// statement is gone. It says so before executing anything.
+fn outdated(e: SqlError) -> bool {
+    e.sqlstate == "0A000" || e.sqlstate == "26000" || string.starts_with(e.sqlstate, "42")
+}
+
+fn start_exchange(mut rows: Rows, mut s: Session) -> Result[(), Error] waits {
+    if rows.kind == Unknown {
+        forget_all(mut s)
+        s.schema_changed = true
+    }
+    if rows.statement.prepared {
+        let alone = s.transaction == Idle
+        match bind(mut rows, mut s) {
+            Ok(()) => return Ok(()),
+            Error(Sql(take e)) => {
+                if !outdated(e) {
+                    return Error(Sql(take e))
+                }
+                // The others are likely outdated too.
+                forget_all(mut s)
+                list.push(mut s.unwanted, rows.statement.id)
+                rows.statement.prepared = false
+                if !alone {
+                    return Error(Sql(take e))
+                }
+            },
+            Error(take e) => return Error(take e),
+        }
+        rows.phase = Unstarted
+        rows.statement.id = new_id(mut s)
+        rows.statement.columns = list.new()
+        rows.statement.returns_rows = false
+    }
+    prepare(mut rows, mut s)?
+    bind(mut rows, mut s)
 }
 
 fn end_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
-    let until = rows.until
-    if rows.returns_rows {
-        let mut packet: Bytes = list.with_capacity(12 + string.byte_len(PORTAL))
-        append_close(mut packet)
-        list.append(mut packet, b"S\x00\x00\x00\x04")
-        send(mut s.writer, packet, until) ?=> |e| lost(take e)
-    }
-    if (receive(mut s, mut rows.row.body, b"3E", until) ?=> |e| lost(take e)) == b'E' {
-        return drain_error(mut rows, mut s, true)
-    }
-    s.portal_open = false
-    if (receive(mut s, mut rows.row.body, b"ZE", until) ?=> |e| lost(take e)) == b'E' {
-        return drain_error(mut rows, mut s, true)
+    if (receive(mut s, mut rows.row.body, b"ZE", rows.until) ?=> |e| lost(take e)) == b'E' {
+        drain_error(mut rows, mut s, true)?
     }
     ready(mut s, rows.row.body)?
     rows.phase = Complete
@@ -113,33 +150,34 @@ fn end_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
 }
 
 fn advance(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
-    let until = rows.until
     list.clear(mut rows.row.cells)
     if rows.phase == Unstarted {
-        let _ = start_exchange(mut rows, mut s)?
+        start_exchange(mut rows, mut s)?
     }
-    let synced = !rows.returns_rows
-    loop {
-        let expected: Bytes = if synced {
-            b"CIE"
-        } else {
-            b"DCE"
-        }
-        match receive(mut s, mut rows.row.body, expected, until) ?=> |e| lost(take e) {
-            b'D' => {
-                decode_row(mut rows.row, rows.columns)?
-                rows.phase = AfterRow
-                return Ok(true)
-            },
-            b'E' => return drain_error(mut rows, mut s, synced),
-            b'C' => {
-                rows.affected = command_count(rows.row.body)?
-                rows.rolled_back = !rows.asks_rollback && equal(rows.row.body, b"ROLLBACK\0")
-                return end_exchange(mut rows, mut s)
-            },
-            _ => return end_exchange(mut rows, mut s),
-        }
+    let expected: Bytes = if rows.statement.returns_rows {
+        b"DCE"
+    } else {
+        b"CIE"
     }
+    match receive(mut s, mut rows.row.body, expected, rows.until) ?=> |e| lost(take e) {
+        b'D' => {
+            decode_row(mut rows.row, rows.statement.columns)?
+            rows.phase = AfterRow
+            return Ok(true)
+        },
+        b'E' => drain_error(mut rows, mut s, true)?,
+        b'C' => {
+            rows.affected = command_count(rows.row.body)?
+            rows.rolled_back = rows.kind != Rollback && equal(rows.row.body, b"ROLLBACK\0")
+            // SELECT INTO made a table, which may hide one a kept statement reads.
+            if !rows.statement.returns_rows && starts_with_word(rows.row.body, 0, b"select") {
+                forget_all(mut s)
+                s.schema_changed = true
+            }
+        },
+        _ => {},
+    }
+    end_exchange(mut rows, mut s)
 }
 
 /// Read one row. Its views expire when the caller advances the cursor.

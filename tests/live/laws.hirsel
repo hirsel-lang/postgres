@@ -1,6 +1,6 @@
 // The upstream cases in NOTICES.md leave out what this client does not offer:
-// COPY, simple queries, named statements, pipelining, MD5 and cleartext
-// passwords, and binary forms of char, name, oid, arrays and extension types.
+// COPY, simple queries, statements prepared by the caller, pipelining, MD5 and
+// cleartext passwords, and binary forms of char, name, oid, arrays and extension types.
 
 @test
 fn every_type_agrees_with_sql_literals(n: Net, c: Clock) waits {
@@ -461,5 +461,140 @@ fn asynchronous_messages_between_rows(n: Net, c: Clock) waits {
     assert(!result.unwrap(postgres.next(mut rows)))
     conn = postgres.finish(take rows)
     assert(ask(mut conn, c, "SELECT current_setting('application_name')") == "n50")
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+/// A connection keeps statements prepared. The answers must be those of a
+/// client that parses every time, whatever happens to the schema in between.
+@test
+fn kept_statements_follow_the_schema(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let mut other = open(n, c)
+    let _ = run(mut other, c, "DROP SCHEMA IF EXISTS kept CASCADE")
+    let _ = run(mut other, c, "CREATE SCHEMA kept")
+    let _ = run(mut conn, c, "SET search_path = pg_temp, kept, public")
+    let _ = run(mut other, c, "CREATE TABLE kept.shape (a int4)")
+    let _ = run(mut other, c, "INSERT INTO kept.shape VALUES (7)")
+    let shape = "SELECT * FROM shape"
+    for _ in 0u64 .. 3 {
+        assert(first(mut conn, c, shape) == "int4 7")
+    }
+    // The server counts one plan per use, all of the same statement.
+    let uses =
+        "SELECT string_agg((generic_plans + custom_plans)::text, ',') FROM pg_prepared_statements WHERE statement = 'SELECT * FROM shape'"
+    assert(ask(mut conn, c, uses) == "3")
+
+    // Another connection changes the result type.
+    let _ = run(mut other, c, "ALTER TABLE kept.shape ALTER a TYPE text USING 'seven'")
+    assert(first(mut conn, c, shape) == "text seven")
+    // The same change where the server can no longer resolve the operator.
+    let by_value = "SELECT count(*)::text FROM shape WHERE a = $1"
+    let mut missing: List[postgres.Param] = list.new()
+    list.push(mut missing, Null)
+    assert(answer(mut conn, c, by_value, missing) == "0")
+    let _ = run(mut other, c, "ALTER TABLE kept.shape ALTER a TYPE int4 USING 8")
+    assert(answer(mut conn, c, by_value, missing) == "0")
+    assert(first(mut conn, c, shape) == "int4 8")
+    let _ = run(mut other, c, "DROP TABLE kept.shape")
+    assert(refused(mut conn, c, shape) == "42P01" && is_idle(conn))
+    let _ = run(mut other, c, "CREATE TABLE kept.shape AS SELECT 'new' AS a")
+    assert(first(mut conn, c, shape) == "text new")
+
+    // The connection drops its own statements, outside and inside a transaction.
+    for (
+        sql,
+        inside,
+    ) in [
+        ("DEALLOCATE ALL", "DEALLOCATE ALL"),
+        ("DISCARD ALL", "DISCARD PLANS"),
+        (
+            "DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$",
+            "DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$",
+        ),
+    ] {
+        let _ = run(mut conn, c, sql)
+        let _ = run(mut conn, c, "SET search_path = pg_temp, kept, public")
+        let _ = run(mut conn, c, "BEGIN")
+        assert(first(mut conn, c, shape) == "text new")
+        let _ = run(mut conn, c, inside)
+        assert(first(mut conn, c, shape) == "text new")
+        let _ = run(mut conn, c, "COMMIT")
+    }
+
+    // Its own schema change, and the undoing of it, inside a transaction.
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "ALTER TABLE kept.shape ALTER a TYPE int4 USING 9")
+    assert(first(mut conn, c, shape) == "int4 9")
+    let _ = run(mut conn, c, "ROLLBACK")
+    let _ = run(mut conn, c, "BEGIN")
+    assert(first(mut conn, c, shape) == "text new")
+    // A temporary table hides the one the kept statement reads.
+    let _ = run(mut conn, c, "SELECT 10 AS a INTO TEMP shape")
+    assert(first(mut conn, c, shape) == "int4 10")
+    let _ = run(mut conn, c, "ROLLBACK")
+    assert(first(mut conn, c, shape) == "text new")
+    let _ = run(mut conn, c, "CREATE TEMP TABLE shape AS SELECT 11 AS a")
+    assert(first(mut conn, c, shape) == "int4 11")
+    let _ = run(mut conn, c, "DROP TABLE pg_temp.shape")
+    assert(first(mut conn, c, shape) == "text new")
+
+    // Another connection's change fails a transaction once, with no wrong answer.
+    let _ = run(mut other, c, "ALTER TABLE kept.shape ALTER a TYPE int4 USING 12")
+    let _ = run(mut conn, c, "BEGIN")
+    assert(refused(mut conn, c, shape) == "0A000" && is_failed(conn))
+    let _ = run(mut conn, c, "ROLLBACK")
+    let _ = run(mut conn, c, "BEGIN")
+    assert(first(mut conn, c, shape) == "int4 12")
+    let _ = run(mut conn, c, "COMMIT")
+
+    // A failed transaction refuses a kept statement and leaves it usable.
+    let _ = run(mut conn, c, "BEGIN")
+    assert(refused(mut conn, c, "SELECT 1/0") == "22012")
+    assert(refused(mut conn, c, shape) == "25P02" && is_failed(conn))
+    let _ = run(mut conn, c, "ROLLBACK")
+    assert(first(mut conn, c, shape) == "int4 12")
+
+    // One FETCH text reads whichever cursor has the name.
+    for (source, expected) in [("13", "int4 13"), ("date '2026-12-22'", "other 2026-12-22")] {
+        let _ = run(mut conn, c, "BEGIN")
+        let _ = run(mut conn, c, "DECLARE reader CURSOR FOR SELECT \(source)")
+        assert(first(mut conn, c, "FETCH ALL FROM reader") == expected)
+        let _ = run(mut conn, c, "CLOSE reader")
+        let _ = run(mut conn, c, "COMMIT")
+    }
+
+    // The server reads an untyped literal as the column's type of the moment.
+    let _ = run(mut conn, c, "SET TimeZone = 'UTC'")
+    let _ = run(mut other, c, "CREATE TABLE kept.moment (at timestamp)")
+    let _ = run(mut other, c, "INSERT INTO kept.moment VALUES ('2026-12-22 07:00')")
+    let mut at: List[postgres.Param] = list.new()
+    list.push(mut at, UntypedText(string.from("2026-12-22 12:00+05")))
+    let moment = "SELECT count(*)::text FROM moment WHERE at = $1"
+    assert(answer(mut conn, c, moment, at) == "0")
+    let _ = run(
+        mut other,
+        c,
+        "ALTER TABLE kept.moment ALTER at TYPE timestamptz USING at AT TIME ZONE 'UTC'",
+    )
+    assert(answer(mut conn, c, moment, at) == "1")
+    let _ = run(mut other, c, "DROP SCHEMA kept CASCADE")
+}
+
+/// More statements than a connection keeps, in rounds, each with its own answer.
+@test
+fn kept_statements_are_bounded(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    for _ in 0u64 .. 2 {
+        for i in 0u64 .. 150 {
+            assert(ask(mut conn, c, "SELECT '\(i)'") == "\(i)")
+            assert(ask(mut conn, c, "SELECT 'often'") == "often")
+        }
+    }
+    // At most 64 kept and the one asking.
+    assert(ask(mut conn, c, "SELECT (count(*) <= 65)::text FROM pg_prepared_statements") == "true")
+    // The most used statement was prepared once.
+    let often =
+        "SELECT (generic_plans + custom_plans)::text FROM pg_prepared_statements WHERE statement LIKE 'SELECT _often_'"
+    assert(ask(mut conn, c, often) == "300")
     result.unwrap(postgres.close(take conn, c, soon(c)))
 }

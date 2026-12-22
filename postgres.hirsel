@@ -6,7 +6,8 @@
 // Fixed-width messages have their exact size in body_limit. A row has at most
 // 1024 fields, with one body buffer and one metadata entry per field. Startup
 // strings and retained parameters are individually limited to 4 KiB. A query
-// holds at most 256 KiB of SQL, one 2 MiB Bind and 1024 parameter OIDs.
+// holds at most 256 KiB of SQL, one 2 MiB Bind and 1024 parameter OIDs. A
+// connection keeps at most 64 prepared statements of at most 8 KiB of SQL.
 // These buffers and the retained metadata are allocated on the run's memory
 // budget. Each admitted length is checked before reserving body storage.
 const BODY_LIMIT: u64 = 2097152
@@ -14,6 +15,10 @@ const BODY_LIMIT: u64 = 2097152
 const FIELD_LIMIT: u64 = 1024
 
 const SQL_LIMIT: u64 = 262144
+
+const KEPT_STATEMENTS: u64 = 64
+
+const KEPT_SQL_LIMIT: u64 = 8192
 
 const STARTUP_VALUE_LIMIT: u64 = 4096
 
@@ -121,11 +126,28 @@ pub opaque type CancelToken: send {
     key: Secret[Bytes]
 }
 
+// Statement 0 is the unnamed one, which the next Parse replaces.
+type Statement {
+    id: u32,
+    prepared: bool,
+    sql: String,
+    types: List[u32],
+    columns: List[u32],
+    returns_rows: bool,
+    used: u64
+}
+
 type Session {
     reader: ReadHalf,
     writer: WriteHalf,
     transaction: Transaction,
-    portal_open: bool,
+    statements: List[Statement],
+    // Statements the server may still hold, closed with the next exchange.
+    unwanted: List[u32],
+    last_statement: u32,
+    uses: u64,
+    // This transaction may have changed the schema and may still undo it.
+    schema_changed: bool,
     parameters: Parameters,
     target: Option[CancelTarget],
     backend: Option[(u32, u32)],
@@ -155,14 +177,14 @@ pub opaque type Rows {
     live: Option[Session],
     until: Until,
     phase: CursorPhase,
-    parse: Bytes,
-    bind: Bytes,
-    types: List[u32],
-    columns: List[u32],
-    returns_rows: bool,
+    kind: Kind,
+    statement: Statement,
+    // The end of Bind, from the parameter formats on. Each send appends the
+    // result formats after args_end.
+    args: Bytes,
+    args_end: u64,
     row: Row,
     affected: i64,
-    asks_rollback: bool,
     rolled_back: bool
 }
 
@@ -222,11 +244,22 @@ fn put_string(mut b: Bytes, s: String) {
 }
 
 fn send(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), Error] waits {
-    let end = list.len(b)
-    let empty = list.slice(b, end, end)
+    send_both(mut w, b, b"", until)
+}
+
+fn send_both(mut w: WriteHalf, first: Bytes, rest: Bytes, until: Until) -> Result[(), Error] waits {
+    let split = list.len(first)
+    let end = split + list.len(rest)
     let mut sent: u64 = 0
     while sent < end {
-        let n = match host.send_pair(mut w, list.slice(b, sent, end), empty, until) {
+        let at = std.order.min(sent, split)
+        let outcome = host.send_pair(
+            mut w,
+            list.slice(first, at, split),
+            list.slice(rest, sent - at, end - split),
+            until,
+        )
+        let n = match outcome {
             Ok(n) => n,
             Error(e) => return Error(transport(e)),
         }
@@ -416,6 +449,9 @@ fn ready(mut s: Session, b: Bytes) -> Result[(), Error] {
         _ => return Error(fields()),
     }
     s.transaction = status
+    if status == Idle {
+        s.schema_changed = false
+    }
     Ok(())
 }
 
@@ -676,7 +712,11 @@ fn secure(
         reader: take reader,
         writer: take writer,
         transaction: Idle,
-        portal_open: false,
+        statements: list.new(),
+        unwanted: list.new(),
+        last_statement: 0,
+        uses: 0,
+        schema_changed: false,
         parameters: Parameters(
             server_version: None,
             client_encoding: None,
@@ -807,8 +847,6 @@ pub fn transaction(c: Conn) -> Option[Transaction] {
     }
 }
 
-const PORTAL: String = "hirsel_rows"
-
 fn parameter_oid(p: Param) -> u32 {
     match p {
         Null => 0,
@@ -885,33 +923,57 @@ fn put_parameter(mut b: Bytes, p: Param) {
     }
 }
 
-fn parse_packet(sql: String, types: List[u32], close_first: bool) -> Bytes {
-    let size = 4 + string.byte_len(sql) + 4 * list.len(types)
-    let prior_close = if close_first {
-        7 + string.byte_len(PORTAL)
-    } else {
-        0
+// A name keeps its length, so Bind's size does not depend on it.
+fn put_name(mut b: Bytes, id: u32) {
+    if id != 0 {
+        list.append(mut b, b"hirsel_")
+        for i in 0u32 .. 8 {
+            let digit: u8 = int.narrow(id >> (28 - 4 * i) & 15)
+            list.push(mut b, b'a' + digit)
+        }
     }
-    let mut b: Bytes = list.with_capacity(17 + size + prior_close)
-    if close_first {
-        append_close(mut b)
-    }
-    start_frame(mut b, b'P', size)
     list.push(mut b, 0)
-    put_string(mut b, sql)
-    let n: u16 = int.narrow(list.len(types))
+}
+
+fn name_size(id: u32) -> u64 {
+    if id == 0 {
+        1
+    } else {
+        16
+    }
+}
+
+fn put_closes(mut b: Bytes, ids: List[u32]) {
+    for id in ids {
+        start_frame(mut b, b'C', 1 + name_size(id))
+        list.push(mut b, b'S')
+        put_name(mut b, id)
+    }
+}
+
+fn put_parse(mut b: Bytes, statement: Statement) {
+    let name = name_size(statement.id)
+    start_frame(
+        mut b,
+        b'P',
+        name + string.byte_len(statement.sql) + 3 + 4 * list.len(statement.types),
+    )
+    put_name(mut b, statement.id)
+    put_string(mut b, statement.sql)
+    let n: u16 = int.narrow(list.len(statement.types))
     list.put_word_be(mut b, n)
-    for id in types {
+    for id in statement.types {
         list.put_word_be(mut b, id)
     }
-    list.append(mut b, b"D\x00\x00\x00\x06S\x00")
+    start_frame(mut b, b'D', 1 + name)
+    list.push(mut b, b'S')
+    put_name(mut b, statement.id)
     list.append(mut b, b"H\x00\x00\x00\x04")
-    take b
 }
 
 fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
     // Leave room for the result-format count and up to FIELD_LIMIT formats.
-    let mut size = string.byte_len(PORTAL) + 13 + 2 * (list.len(params) + FIELD_LIMIT)
+    let mut size = 1 + name_size(1) + 6 + 2 * (list.len(params) + FIELD_LIMIT)
     for p in params {
         let n = parameter_size(p)
         if n > BODY_LIMIT || size + 4 + n > BODY_LIMIT {
@@ -927,11 +989,7 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
             return Error(InvalidRequest)
         }
     }
-    // Reserve the Execute, Close and Sync bytes outside the Bind size bound.
-    let mut b: Bytes = list.with_capacity(size + 22 + 2 * string.byte_len(PORTAL))
-    start_frame(mut b, b'B', 0)
-    put_string(mut b, PORTAL)
-    list.push(mut b, 0)
+    let mut b: Bytes = list.with_capacity(size + 15)
     let n: u16 = int.narrow(list.len(params))
     list.put_word_be(mut b, n)
     for param in params {
@@ -949,16 +1007,13 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
     Ok(take b)
 }
 
-fn bind_results(mut b: Bytes, columns: List[u32]) {
+// The result formats end Bind. Execute runs the unnamed portal to completion
+// and Sync ends the exchange, so all three travel together.
+fn finish_bind(mut b: Bytes, columns: List[u32]) {
     let n: u16 = int.narrow(list.len(columns))
     list.put_word_be(mut b, n)
     for id in columns {
         list.put_word_be(mut b, column_format(id))
-    }
-    let length: u64 = list.len(b) - 1
-    for i in 0u64 .. 4 {
-        let byte: u8 = int.truncate(length >> (24 - 8 * i))
-        let _ = list.set(mut b, i + 1, byte)
     }
 }
 
@@ -1008,14 +1063,147 @@ fn starts_with_word(sql: Bytes, at: u64, word: Bytes) -> bool {
     true
 }
 
-// COMMIT, END and PREPARE TRANSACTION all answer ROLLBACK in a failed
-// transaction. Only a statement that asked for it may report success.
-fn asks_rollback(sql: Bytes) -> bool {
+fn starts_with_any(sql: Bytes, at: u64, words: List[String]) -> bool {
+    for word in words {
+        if starts_with_word(sql, at, string.as_bytes(word)) {
+            return true
+        }
+    }
+    false
+}
+
+// Reusable statements either return no rows or are planned again by the
+// server, which refuses them once their result type has changed. FETCH, SHOW
+// and EXECUTE can return other columns without that check. Anything unknown
+// may change the schema or drop prepared statements.
+type Kind: key = Reusable | Rollback | OneUse | Unknown
+
+fn statement_kind(sql: Bytes) -> Kind {
     let at = first_token(sql)
-    starts_with_word(sql, at, b"rollback") || starts_with_word(sql, at, b"abort")
+    if starts_with_any(sql, at, ["rollback", "abort"]) {
+        Rollback
+    } else if at < list.len(sql) && sql[at] == b'('
+        || starts_with_any(
+            sql,
+            at,
+            [
+                "select",
+                "insert",
+                "update",
+                "delete",
+                "with",
+                "merge",
+                "values",
+                "table",
+                "begin",
+                "start",
+                "commit",
+                "end",
+                "savepoint",
+                "release",
+                "set",
+            ],
+        ) {
+        Reusable
+    } else if starts_with_any(
+        sql,
+        at,
+        ["fetch", "move", "declare", "close", "show", "listen", "unlisten", "notify", "lock"],
+    ) {
+        OneUse
+    } else {
+        Unknown
+    }
+}
+
+fn same_types(a: List[u32], b: List[u32]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn new_statement(id: u32, take sql: String, take types: List[u32]) -> Statement {
+    Statement(
+        id,
+        prepared: false,
+        sql: take sql,
+        types: take types,
+        columns: list.new(),
+        returns_rows: false,
+        used: 0,
+    )
+}
+
+fn new_id(mut s: Session) -> u32 {
+    s.last_statement = if s.last_statement == 4294967295 {
+        1
+    } else {
+        s.last_statement + 1
+    }
+    s.last_statement
+}
+
+// Take the prepared statement for this SQL and these types, or start a new one.
+fn claim(mut s: Session, sql: String, take types: List[u32], reuse: bool) -> Statement {
+    if !reuse {
+        return new_statement(0, string.from(sql), take types)
+    }
+    let count = list.len(s.statements)
+    for i in 0u64 .. count {
+        if s.statements[i].sql == sql && same_types(s.statements[i].types, types) {
+            list.swap(mut s.statements, i, count - 1)
+            return option.unwrap(list.pop(mut s.statements))
+        }
+    }
+    new_statement(new_id(mut s), string.from(sql), take types)
+}
+
+// Return a statement to its session, in place of the least recently used one.
+fn keep(mut s: Session, take statement: Statement) {
+    let mut kept = take statement
+    if kept.id == 0 || !kept.prepared {
+        return
+    }
+    if s.schema_changed {
+        list.push(mut s.unwanted, kept.id)
+        return
+    }
+    let count = list.len(s.statements)
+    if count == KEPT_STATEMENTS {
+        let mut oldest = 0u64
+        for i in 1u64 .. count {
+            if s.statements[i].used < s.statements[oldest].used {
+                oldest = i
+            }
+        }
+        list.swap(mut s.statements, oldest, count - 1)
+        list.push(mut s.unwanted, option.unwrap(list.pop(mut s.statements)).id)
+    }
+    s.uses += 1
+    kept.used = s.uses
+    list.push(mut s.statements, take kept)
+}
+
+fn forget_all(mut s: Session) {
+    while let Some(take statement) = list.pop(mut s.statements) {
+        list.push(mut s.unwanted, statement.id)
+    }
 }
 
 /// Prepare a lazy exchange bounded by an absolute monotonic deadline, including every pull and drain.
+///
+/// The first use of a statement takes two round trips and later uses take one,
+/// because the connection keeps it prepared. UntypedText is the exception: the
+/// server chose its type from the schema at the time, so it is parsed each time.
+/// If another connection changes the result type of a kept statement, its next
+/// use is prepared again. Inside a transaction block the server ends the
+/// transaction instead, with SQLSTATE 0A000. Running the transaction again works.
 pub fn query(
     mut conn: Conn,
     sql: String,
@@ -1023,9 +1211,8 @@ pub fn query(
     clock: Clock,
     deadline: u64,
 ) -> Result[Rows, Error] {
-    let close_first = match conn.live {
-        Some(s) => s.portal_open,
-        None => return Error(ConnectionClosed),
+    if let None = conn.live {
+        return Error(ConnectionClosed)
     }
     if string.byte_len(sql) > SQL_LIMIT || list.len(params) > FIELD_LIMIT {
         return Error(RequestTooLarge)
@@ -1033,25 +1220,31 @@ pub fn query(
     if has(string.as_bytes(sql), 0) {
         return Error(InvalidRequest)
     }
+    let kind = statement_kind(string.as_bytes(sql))
+    let mut reuse = (kind == Reusable || kind == Rollback) && string.byte_len(sql) <= KEPT_SQL_LIMIT
     let mut types: List[u32] = list.with_capacity(list.len(params))
     for p in params {
+        if let UntypedText(_) = p {
+            reuse = false
+        }
         list.push(mut types, parameter_oid(p))
     }
-    let b = bind_parameters(params)?
-    let p = parse_packet(sql, types, close_first)
-    let live = replace(mut conn.live, None)
+    let args = bind_parameters(params)?
+    let Some(take session) = replace(mut conn.live, None) else {
+        return Error(ConnectionClosed)
+    }
+    let mut s = take session
+    let statement = claim(mut s, sql, take types, reuse && !s.schema_changed)
     Ok(Rows(
-        live: take live,
+        live: Some(take s),
         until: At(clock, deadline),
         phase: Unstarted,
-        parse: take p,
-        bind: take b,
-        types: take types,
-        columns: list.new(),
-        returns_rows: false,
+        kind,
+        statement: take statement,
+        args_end: list.len(args),
+        args: take args,
         row: Row(body: list.new(), cells: list.new()),
         affected: 0,
-        asks_rollback: asks_rollback(string.as_bytes(sql)),
         rolled_back: false,
     ))
 }
@@ -1332,11 +1525,14 @@ pub fn cancel(
 
 /// Recover the session after exhaustion or a drained SQL error. Finishing
 /// an unfinished exchange or an exchange that issued a cancel token retires
-/// the connection.
+/// the connection. The first `next` sends the whole statement, so leaving its
+/// rows unread does not undo it.
 pub fn finish(take rows: Rows) -> Conn {
-    let Rows(live: take session, phase: phase, ..) = take rows
+    let Rows(live: take session, phase: phase, statement: take statement, ..) = take rows
     if phase == Complete || phase == Unstarted {
-        if let Some(take s) = take session {
+        if let Some(take live) = take session {
+            let mut s = take live
+            keep(mut s, take statement)
             if !s.retire {
                 return Conn(live: Some(take s))
             }

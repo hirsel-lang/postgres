@@ -100,21 +100,6 @@ fn expect_frame(mut reader: ReadHalf, tag: u8, body: Bytes) waits {
     expect_bytes(mut reader, body)
 }
 
-// §53.7 Execute for the hirsel_rows portal: its max_rows word.
-fn receive_execute(mut reader: ReadHalf) -> u32 waits {
-    expect_bytes(mut reader, b"E\x00\x00\x00\x14hirsel_rows\0")
-    let mut limit: Bytes = list.with_capacity(4)
-    while list.len(limit) < 4 {
-        let remaining = 4 - list.len(limit)
-        if result.unwrap(host.recv_bounded(mut reader, mut limit, remaining, Never)) == 0 {
-            fail("client closed inside Execute")
-        }
-    }
-    list.word_be(limit, 0)
-}
-
-const BULK_ROWS: u32 = 1000
-
 fn expect_eof(mut reader: ReadHalf) waits {
     let mut data: Bytes = list.with_capacity(1)
     if result.unwrap(host.recv_bounded(mut reader, mut data, 1, Never)) != 0 {
@@ -199,8 +184,8 @@ fn peer(take input: Peer) waits {
         FatalDuringSync => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            expect_frame(mut reader, b'P', b"\0SELECT missing\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0SELECT missing\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
             // §§53.2.3 and 53.2.9. Parse fails, then the server shuts
             // down during resynchronization and reports admin_shutdown.
@@ -218,8 +203,8 @@ fn peer(take input: Peer) waits {
         SelectAnswer => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            expect_frame(mut reader, b'P', b"\0SELECT 6 * 7 AS answer\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0SELECT 6 * 7 AS answer\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
             send_frame(mut writer, b'1', b"")
             send_frame(mut writer, b't', b"\0\0")
@@ -229,15 +214,12 @@ fn peer(take input: Peer) waits {
                 b'T',
                 b"\0\x01answer\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0",
             )
-            expect_frame(mut reader, b'B', b"hirsel_rows\0\0\0\0\0\0\0\x01\0\x01")
-            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
-            expect_frame(mut reader, b'H', b"")
+            expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\x01\0\x01")
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
+            expect_frame(mut reader, b'S', b"")
             send_frame(mut writer, b'2', b"")
             send_frame(mut writer, b'D', b"\0\x01\0\0\0\x04\0\0\0\x2a")
             send_frame(mut writer, b'C', b"SELECT 1\0")
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
-            expect_frame(mut reader, b'S', b"")
-            send_frame(mut writer, b'3', b"")
             send_frame(mut writer, b'Z', b"I")
             expect_frame(mut reader, b'X', b"")
         },
@@ -259,10 +241,9 @@ fn peer(take input: Peer) waits {
             expect_frame(
                 mut reader,
                 b'B',
-                b"hirsel_rows\0\0\0\x02\0\x01\0\0\0\x02\0\0\0\x04\0\0\0\x2a\0\0\0\x2412345678-1234-5678-abcd-1234567890ab\0\0",
+                b"\0\0\0\x02\0\x01\0\0\0\x02\0\0\0\x04\0\0\0\x2a\0\0\0\x2412345678-1234-5678-abcd-1234567890ab\0\0",
             )
-            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
             expect_frame(mut reader, b'S', b"")
             send_frame(mut writer, b'2', b"")
             send_frame(
@@ -276,7 +257,8 @@ fn peer(take input: Peer) waits {
         FlightFusion => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            // A failed row-producing Bind skips Execute and Flush. Sync is not yet queued.
+            // An untyped parameter uses the unnamed statement. Sync travels with
+            // Bind, so a failed Bind needs no further flight.
             expect_frame(mut reader, b'P', b"\0SELECT $1::uuid\0\0\x01\0\0\0\0")
             expect_frame(mut reader, b'D', b"S\0")
             expect_frame(mut reader, b'H', b"")
@@ -287,41 +269,37 @@ fn peer(take input: Peer) waits {
                 b'T',
                 b"\0\x01uuid\0\0\0\0\0\0\0\0\0\x0b\x86\0\x10\xff\xff\xff\xff\0\0",
             )
-            expect_frame(
-                mut reader,
-                b'B',
-                b"hirsel_rows\0\0\0\x01\0\0\0\x01\0\0\0\x03bad\0\x01\0\0",
-            )
-            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
-            expect_frame(mut reader, b'H', b"")
-            send_frame(mut writer, b'E', b"VERROR\0C22P02\0Minvalid input syntax for type uuid\0\0")
+            expect_frame(mut reader, b'B', b"\0\0\0\x01\0\0\0\x01\0\0\0\x03bad\0\x01\0\0")
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
             expect_frame(mut reader, b'S', b"")
+            send_frame(mut writer, b'E', b"VERROR\0C22P02\0Minvalid input syntax for type uuid\0\0")
             send_frame(mut writer, b'Z', b"I")
-            // The failed Bind may have left its portal, so the next statement closes it.
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
-            // NoData needs two response flights. The second includes Sync.
-            expect_frame(mut reader, b'P', b"\0UPDATE items SET n = 10\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0UPDATE items SET n = 10\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
-            send_frame(mut writer, b'3', b"")
             send_frame(mut writer, b'1', b"")
             send_frame(mut writer, b't', b"\0\0")
             send_frame(mut writer, b'n', b"")
-            expect_frame(mut reader, b'B', b"hirsel_rows\0\0\0\0\0\0\0\0")
-            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
-            expect_frame(mut reader, b'S', b"")
-            send_frame(mut writer, b'2', b"")
-            send_frame(mut writer, b'C', b"UPDATE 1\0")
-            send_frame(mut writer, b'3', b"")
-            send_frame(mut writer, b'Z', b"I")
+            // The second use is one flight, and nothing is sent until all of it arrives.
+            for reply in ["UPDATE 1\0", "UPDATE 2\0"] {
+                expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\0")
+                expect_frame(mut reader, b'E', b"\0\0\0\0\0")
+                expect_frame(mut reader, b'S', b"")
+                send_frame(mut writer, b'2', b"")
+                send_frame(mut writer, b'C', string.as_bytes(reply))
+                send_frame(mut writer, b'Z', b"I")
+            }
             expect_frame(mut reader, b'X', b"")
         },
         BulkRows => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            expect_frame(mut reader, b'P', b"\0SELECT generate_series(1, 1000) AS n\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(
+                mut reader,
+                b'P',
+                b"hirsel_aaaaaaab\0SELECT generate_series(1, 1000) AS n\0\0\0",
+            )
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
             send_frame(mut writer, b'1', b"")
             send_frame(mut writer, b't', b"\0\0")
@@ -330,47 +308,28 @@ fn peer(take input: Peer) waits {
                 b'T',
                 b"\0\x01n\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0",
             )
-            expect_frame(mut reader, b'B', b"hirsel_rows\0\0\0\0\0\0\0\x01\0\x01")
-            // §53.2.3: Execute returns at most max_rows rows (0: all), then
-            // PortalSuspended while rows remain; each Execute is one round trip.
-            let mut executes = 0u32
-            let mut limit = receive_execute(mut reader)
-            expect_frame(mut reader, b'H', b"")
-            executes += 1
+            expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\x01\0\x01")
+            // §53.2.3: a nonzero max_rows would suspend the portal and cost
+            // another round trip for every batch.
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
+            expect_frame(mut reader, b'S', b"")
             send_frame(mut writer, b'2', b"")
             let mut data: Bytes = list.with_capacity(10)
-            let mut sent = 0u32
-            for value in 1u32 .. BULK_ROWS + 1 {
-                if limit != 0 && sent == limit {
-                    send_frame(mut writer, b's', b"")
-                    limit = receive_execute(mut reader)
-                    expect_frame(mut reader, b'H', b"")
-                    executes += 1
-                    sent = 0
-                }
+            for value in 1u32 .. 1001 {
                 list.clear(mut data)
                 list.append(mut data, b"\0\x01\0\0\0\x04")
                 list.put_word_be(mut data, value)
                 send_frame(mut writer, b'D', data)
-                sent += 1
-            }
-            // The caller sets no row or byte budget, so the bound is
-            // ceil(BULK_ROWS / BULK_ROWS) = 1 Execute round trip.
-            if executes > 1 {
-                fail("bulk rows law: the client paid more than one Execute round trip")
             }
             send_frame(mut writer, b'C', b"SELECT 1000\0")
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
-            expect_frame(mut reader, b'S', b"")
-            send_frame(mut writer, b'3', b"")
             send_frame(mut writer, b'Z', b"I")
             expect_frame(mut reader, b'X', b"")
         },
         LostBeforeExecute => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            expect_frame(mut reader, b'P', b"\0COMMIT\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0COMMIT\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
             drop(take writer)
             expect_eof(mut reader)
@@ -379,15 +338,14 @@ fn peer(take input: Peer) waits {
         LostAfterExecute => {
             authenticate(mut reader, mut writer)
             send_frame(mut writer, b'Z', b"I")
-            expect_frame(mut reader, b'P', b"\0COMMIT\0\0\0")
-            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0COMMIT\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
             expect_frame(mut reader, b'H', b"")
             send_frame(mut writer, b'1', b"")
             send_frame(mut writer, b't', b"\0\0")
             send_frame(mut writer, b'n', b"")
-            expect_frame(mut reader, b'B', b"hirsel_rows\0\0\0\0\0\0\0\0")
-            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
-            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
+            expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\0")
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
             expect_frame(mut reader, b'S', b"")
             // The stream ends inside CommandComplete.
             send_frame(mut writer, b'2', b"")
@@ -552,16 +510,17 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             } else {
                 fail("failed Bind must recover through Sync")
             }
-            if result
-                .unwrap(postgres.execute(
-                mut conn,
-                "UPDATE items SET n = 10",
-                list.new(),
-                clock,
-                deadline,
-            ))
-                != 1 {
-                fail("NoData exchange must recover the update count")
+            for updated in 1i64 .. 3 {
+                let count = postgres.execute(
+                    mut conn,
+                    "UPDATE items SET n = 10",
+                    list.new(),
+                    clock,
+                    deadline,
+                )
+                if result.unwrap(count) != updated {
+                    fail("NoData exchange must recover the update count")
+                }
             }
             result.unwrap(postgres.close(take conn, clock, deadline))
         },

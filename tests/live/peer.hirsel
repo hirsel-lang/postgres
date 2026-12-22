@@ -127,6 +127,31 @@ fn typed(
     conn = postgres.finish(take rows)
 }
 
+// The type and text of the only value of the only row.
+fn first(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
+    let mut rows = result.unwrap(postgres.query(mut conn, sql, list.new(), c, soon(c)))
+    assert(result.unwrap(postgres.next(mut rows)))
+    let mut text: Bytes = list.new()
+    {
+        let row = option.unwrap(postgres.row(rows))
+        match option.unwrap(postgres.field(row, 0)).value {
+            Int4(value) => list.append(mut text, string.as_bytes("int4 \(value)")),
+            Text => {
+                list.append(mut text, b"text ")
+                list.append(mut text, option.unwrap(postgres.data(row, 0)))
+            },
+            OtherText => {
+                list.append(mut text, b"other ")
+                list.append(mut text, option.unwrap(postgres.data(row, 0)))
+            },
+            _ => fail("\(sql) returned an unexpected type"),
+        }
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+    result.unwrap(string.from_utf8(take text))
+}
+
 // The SQLSTATE of a refused statement.
 fn refused(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
     match postgres.execute(mut conn, sql, list.new(), c, soon(c)) {

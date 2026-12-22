@@ -16,8 +16,15 @@ are test fixtures.
 The [live laws](tests/live/laws.hirsel) run against a PostgreSQL 17.12 container.
 The `setup` step in [laws.yml](.github/workflows/laws.yml) starts it.
 [tests/select](tests/select/main.hirsel) is pgbench's select-only script through
-this client. It checks every answer. The client takes three round trips per
-query, where `pgbench -M extended` takes one.
+this client. It checks every answer.
+
+A connection keeps up to 64 statements prepared. The first use of a statement
+takes two round trips and later uses take one. A statement with an
+`UntypedText` parameter always takes two, because the server chooses the
+parameter's type from the schema each time. If another connection changes the
+result type of a kept statement, the client prepares it again. Inside a
+transaction block PostgreSQL fails the transaction instead, with SQLSTATE
+`0A000`. Run the transaction again.
 
 If the connection ends after a statement was sent and before its result
 arrived, the error is `OutcomeUnknown`. The server may have committed it.

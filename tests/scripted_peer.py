@@ -16,7 +16,6 @@ CASES = (
     "short", "negative", "large", "tag", "nonce", "signature", "alpn",
     "short-row", "trailing", "reuse", "ssl-refused", "ssl-extra", "cancel",
 )
-PORTAL = b"hirsel_rows\0"
 DESCRIPTION = struct.pack("!h2sIhIhih", 1, b"x\0", 0, 0, 23, 4, -1, 0)
 SQL_ERROR = b"SERROR\0VERROR\0C22012\0Mdivision by zero\0Dscripted detail\0\0"
 
@@ -92,96 +91,94 @@ def authenticate(peer, name):
     return True
 
 
-def close_portal(peer):
-    expect(peer, b"C", b"P" + PORTAL)
+class Statements:
+    """The statements one connection has named, and those it must close."""
+
+    def __init__(self):
+        self.names, self.count, self.unwanted = {}, 0, []
+
+    def name(self, sql):
+        self.count += 1
+        digits = (b"abcdefghijklmnop"[self.count >> shift & 15] for shift in range(28, -4, -4))
+        self.names[sql] = b"hirsel_" + bytes(digits) + b"\0"
+        return self.names[sql]
 
 
-def begin(peer, sql, rows=True):
-    expect(peer, b"P", b"\0" + sql + bytes(3))
-    expect(peer, b"D", b"S\0")
+def expect_parse(peer, known, sql):
+    name = known.name(sql)
+    unwanted, known.unwanted = known.unwanted, []
+    for old in unwanted:
+        expect(peer, b"C", b"S" + old)
+    expect(peer, b"P", name + sql + bytes(3))
+    expect(peer, b"D", b"S" + name)
     expect(peer, b"H")
-    send(peer, b"1")
-    send(peer, b"t", bytes(2))
-    if rows:
-        send(peer, b"T", DESCRIPTION)
-    else:
-        send(peer, b"n")
+    for _ in unwanted:
+        send(peer, b"3")
+
+
+def begin(peer, known, sql, rows=True):
+    # A statement this connection has prepared takes one flight.
+    if sql not in known.names:
+        expect_parse(peer, known, sql)
+        send(peer, b"1")
+        send(peer, b"t", bytes(2))
+        if rows:
+            send(peer, b"T", DESCRIPTION)
+        else:
+            send(peer, b"n")
     formats = b"\x00\x01\x00\x01" if rows else bytes(2)
-    expect(peer, b"B", PORTAL + bytes(5) + formats)
-    expect(peer, b"E", PORTAL + bytes(4))
-    if rows:
-        expect(peer, b"H")
-    else:
-        close_portal(peer)
-        expect(peer, b"S")
-    send(peer, b"2")
-
-
-def finish(peer, status, rows=True):
-    if rows:
-        close_portal(peer)
-        expect(peer, b"S")
-    send(peer, b"3")
-    send(peer, b"Z", status)
-
-
-def sync(peer, status):
+    expect(peer, b"B", b"\0" + known.names[sql] + bytes(4) + formats)
+    expect(peer, b"E", bytes(5))
     expect(peer, b"S")
-    send(peer, b"Z", status)
+    send(peer, b"2")
 
 
 def row(peer, number):
     send(peer, b"D", struct.pack("!hIi", 1, 4, number))
 
 
-def query(peer, sql, number, status):
-    begin(peer, sql)
+def query(peer, known, sql, number, status):
+    begin(peer, known, sql)
     row(peer, number)
     send(peer, b"C", b"SELECT 1\0")
-    finish(peer, status)
+    send(peer, b"Z", status)
 
 
-def command(peer, sql, tag, status):
-    begin(peer, sql, rows=False)
+def command(peer, known, sql, tag, status):
+    begin(peer, known, sql, rows=False)
     send(peer, b"C", tag + b"\0")
-    finish(peer, status, rows=False)
+    send(peer, b"Z", status)
 
 
 def recover(peer):
-    begin(peer, b"SELECT 1 / x FROM inputs")
+    known = Statements()
+    begin(peer, known, b"SELECT 1 / x FROM inputs")
     send(peer, b"A", b"\0\0\0\x01channel\0payload\0")
     send(peer, b"N", b"SNOTICE\0VNOTICE\0C00000\0Mscripted notice\0\0")
     send(peer, b"S", b"standard_conforming_strings\0off\0")
     row(peer, 7)
     send(peer, b"E", SQL_ERROR)
-    sync(peer, b"I")
-    close_portal(peer)
-    send(peer, b"3")
-    query(peer, b"SELECT 42", 42, b"I")
+    send(peer, b"Z", b"I")
+    query(peer, known, b"SELECT 42", 42, b"I")
 
-    begin(peer, b"SELECT 'late'")
+    begin(peer, known, b"SELECT 'late'")
     send(peer, b"C", b"SELECT 0\0")
-    close_portal(peer)
-    expect(peer, b"S")
-    send(peer, b"3")
     send(peer, b"E", SQL_ERROR)
     send(peer, b"Z", b"I")
 
-    command(peer, b"BEGIN", b"BEGIN", b"T")
-    command(peer, b"SAVEPOINT recover", b"SAVEPOINT", b"T")
-    begin(peer, b"SELECT 1 / x FROM inputs")
+    command(peer, known, b"BEGIN", b"BEGIN", b"T")
+    command(peer, known, b"SAVEPOINT recover", b"SAVEPOINT", b"T")
+    begin(peer, known, b"SELECT 1 / x FROM inputs")
     send(peer, b"E", SQL_ERROR)
-    sync(peer, b"E")
-    close_portal(peer)
-    send(peer, b"3")
-    expect(peer, b"P", b"\0SELECT 1\0\0\0")
-    expect(peer, b"D", b"S\0")
-    expect(peer, b"H")
+    send(peer, b"Z", b"E")
+    expect_parse(peer, known, b"SELECT 1")
     send(peer, b"E", b"VERROR\0C25P02\0Mcurrent transaction is aborted\0\0")
-    sync(peer, b"E")
-    command(peer, b"ROLLBACK TO SAVEPOINT recover", b"ROLLBACK", b"T")
-    query(peer, b"SELECT 1", 1, b"T")
-    command(peer, b"ROLLBACK", b"ROLLBACK", b"I")
+    expect(peer, b"S")
+    send(peer, b"Z", b"E")
+    known.unwanted.append(known.names.pop(b"SELECT 1"))
+    command(peer, known, b"ROLLBACK TO SAVEPOINT recover", b"ROLLBACK", b"T")
+    query(peer, known, b"SELECT 1", 1, b"T")
+    command(peer, known, b"ROLLBACK", b"ROLLBACK", b"I")
     expect(peer, b"X")
     ended(peer)
 
@@ -229,10 +226,10 @@ def serve(listener):
                                     cancel.unwrap().close()
                                 except (ConnectionResetError, ssl.SSLEOFError):
                                     pass
-                        query(peer, b"SELECT 42", 42, b"I")
+                        query(peer, Statements(), b"SELECT 42", 42, b"I")
                         ended(peer)
                     else:
-                        begin(peer, b"SELECT 1")
+                        begin(peer, Statements(), b"SELECT 1")
                         payload = {
                             "short-row": bytes.fromhex("00017fffffff"),
                             "trailing": bytes.fromhex("0001000000040000000199"),
