@@ -274,6 +274,7 @@ def main():
              "-o", helper.relative_to(stage)], cwd=stage, check=True,
         )
         subprocess.run([helper], cwd=ROOT, check=True)
+        subprocess.run([compiler, "lock", "."], cwd=directory, check=True)
         check_direct(compiler, directory)
         print(f"direct: {len(CASES)} scripted peer cases passed")
 

@@ -1,0 +1,189 @@
+// The client against PostgreSQL 17.12. The server judges every parameter, and
+// rows are checked against SQL literals, digests or server state.
+const SERVER: String = "10.231.77.2"
+
+// tls/ca.pem. The Tls grant pins its digest.
+const ROOTS: String =
+    "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVOgAwIBAgIUDh/lO4xOJITHiNKhJQBSSDOLPiYwCgYIKoZIzj0EAwIw\nJDEiMCAGA1UEAwwZSGlyc2VsIFBvc3RncmVTUUwgdGVzdCBDQTAeFw0yNjEyMjIx\nMzQ2MjZaFw00NjEyMTcxMzQ2MjZaMCQxIjAgBgNVBAMMGUhpcnNlbCBQb3N0Z3Jl\nU1FMIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARpmr5sdo7y0whn\nKBLF7yyT0cUHdxIuSTIjdYldGb7mHeJP6ExEfzuHEc/VBRUNyC0qWGFqqV35NpWz\nAsHxguuLo2MwYTAdBgNVHQ4EFgQU54JIu6Olrythgbw3p3bWIUcs7vAwHwYDVR0j\nBBgwFoAU54JIu6Olrythgbw3p3bWIUcs7vAwDwYDVR0TAQH/BAUwAwEB/zAOBgNV\nHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgZHm2sEjb7PkzsYSgDBF1b9ST\n9KxJVzrmyicTKAW0GvsCIDrkh53T10ToXFyHsQygkzZVT5mpLgaEW4Vw0IBg9uEQ\n-----END CERTIFICATE-----\n"
+
+const SECOND: u64 = 1000000000
+
+fn soon(c: Clock) -> u64 {
+    host.mono_ns(c) + 20 * SECOND
+}
+
+fn config(c: Clock, password: String) -> postgres.Config {
+    postgres.Config(
+        host: string.from(SERVER),
+        port: 5432,
+        user: string.from("postgres"),
+        database: string.from("postgres"),
+        password: result
+            .unwrap(secret.seal(string.into_bytes(string.from(password)), "tls_send(10.231.77.2)")),
+        random: provide.random(host.mono_ns(c)),
+        clock: c,
+        deadline: soon(c),
+    )
+}
+
+fn trust() -> Trust {
+    let mut pem: Bytes = list.new()
+    list.append(mut pem, string.as_bytes(ROOTS))
+    Roots(take pem)
+}
+
+fn open(n: Net, c: Clock) -> postgres.Conn waits {
+    result.unwrap(postgres.connect(n, trust(), config(c, "pencil")))
+}
+
+fn run(mut conn: postgres.Conn, c: Clock, sql: String) -> i64 waits {
+    result.unwrap(postgres.execute(mut conn, sql, list.new(), c, soon(c)))
+}
+
+// The text of a one-row, one-column answer.
+fn answer(
+    mut conn: postgres.Conn,
+    c: Clock,
+    sql: String,
+    params: List[postgres.Param],
+) -> String waits {
+    let mut rows = result.unwrap(postgres.query(mut conn, sql, params, c, soon(c)))
+    assert(result.unwrap(postgres.next(mut rows)))
+    let mut text: Bytes = list.new()
+    {
+        let row = option.unwrap(postgres.row(rows))
+        list.append(mut text, option.unwrap(postgres.data(row, 0)))
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+    result.unwrap(string.from_utf8(take text))
+}
+
+fn ask(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
+    answer(mut conn, c, sql, list.new())
+}
+
+fn is_idle(conn: postgres.Conn) -> bool {
+    match postgres.transaction(conn) {
+        Some(Idle) => true,
+        _ => false,
+    }
+}
+
+fn is_retired(conn: postgres.Conn) -> bool {
+    match postgres.transaction(conn) {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn same_bytes(a: Bytes, b: Bytes) -> bool {
+    std.hex.encode(a) == std.hex.encode(b)
+}
+
+fn same(p: postgres.Param, f: postgres.Field, data: Option[View[Bytes]]) -> bool {
+    match (p, f.value) {
+        (Null, Null) => true,
+        (Bool(a), Bool(b)) => a == b,
+        (Int2(a), Int2(b)) => a == b,
+        (Int4(a), Int4(b)) => a == b,
+        (Int8(a), Int8(b)) => a == b,
+        (Float8(a), Float8(b)) => float.to_bits64(a) == float.to_bits64(b),
+        (Text(a), Text) => same_bytes(string.as_bytes(a), option.unwrap(data)),
+        (UntypedText(a), OtherText) => same_bytes(string.as_bytes(a), option.unwrap(data)),
+        (Bytea(a), Bytea) => same_bytes(a, option.unwrap(data)),
+        _ => false,
+    }
+}
+
+// One value against its SQL literal, both ways. Column 0 is the server's
+// literal. Column 1 is the server's own comparison of the bound parameter with
+// it, on the type's binary send form, so NaN and the sign of zero count.
+fn typed(
+    mut conn: postgres.Conn,
+    c: Clock,
+    sql_type: String,
+    oid: u32,
+    send: String,
+    literal: String,
+    take value: postgres.Param,
+) waits {
+    let mut params: List[postgres.Param] = list.new()
+    list.push(mut params, take value)
+    let sql = "SELECT \(literal)::\(sql_type), \(send)($1::\(sql_type)) IS NOT DISTINCT FROM \(send)(\(literal)::\(sql_type))"
+    let mut rows = result.unwrap(postgres.query(mut conn, sql, params, c, soon(c)))
+    assert(result.unwrap(postgres.next(mut rows)))
+    {
+        let row = option.unwrap(postgres.row(rows))
+        let got = option.unwrap(postgres.field(row, 0))
+        if got.oid != oid || !same(option.unwrap(list.get(params, 0)), got, postgres.data(row, 0)) {
+            fail("\(literal)::\(sql_type) was decoded wrongly")
+        }
+        let Some(postgres.Field(value: Bool(true), ..)) = postgres.field(row, 1) else {
+            fail("the server received a different value than \(literal)::\(sql_type)")
+        }
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+}
+
+// The SQLSTATE of a refused statement.
+fn refused(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
+    match postgres.execute(mut conn, sql, list.new(), c, soon(c)) {
+        Error(Sql(e)) => string.from(e.sqlstate),
+        _ => fail("expected an ordinary SQL error from \(sql)"),
+    }
+}
+
+fn is_failed(conn: postgres.Conn) -> bool {
+    match postgres.transaction(conn) {
+        Some(Failed) => true,
+        _ => false,
+    }
+}
+
+// Wait on the server until backend `pid` blocks on `event`.
+fn await_backend(mut conn: postgres.Conn, c: Clock, pid: String, event: String) waits {
+    let _ = run(
+        mut conn,
+        c, "DO $$ BEGIN WHILE NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = \(pid) AND wait_event = '\(event)') LOOP PERFORM pg_sleep(0.005); PERFORM pg_stat_clear_snapshot(); END LOOP; END $$",
+    )
+}
+
+type Killer: send {
+    net: Net,
+    clock: Clock,
+    pid: String,
+    event: String
+}
+
+fn terminate(take input: Killer) waits {
+    let Killer(net: n, clock: c, pid: take pid, event: take event) = take input
+    let mut conn = open(n, c)
+    await_backend(mut conn, c, pid, event)
+    assert(ask(mut conn, c, "SELECT pg_terminate_backend(\(pid))::text") == "true")
+}
+
+type Canceller: send {
+    net: Net,
+    clock: Clock,
+    pid: String,
+    token: postgres.CancelToken
+}
+
+fn cancel(take input: Canceller) waits {
+    let Canceller(net: n, clock: c, pid: take pid, token: take token) = take input
+    let mut conn = open(n, c)
+    await_backend(mut conn, c, pid, "PgSleep")
+    result.unwrap(postgres.cancel(n, take token, c, soon(c)))
+}
+
+fn blob(size: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(size)
+    let mut x = 1u32
+    for _ in 0u64 .. size {
+        x = int.wrapping_add(int.wrapping_mul(x, 1103515245), 12345)
+        list.push(mut b, int.truncate(x >> 16))
+    }
+    take b
+}

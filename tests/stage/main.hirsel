@@ -10,7 +10,10 @@ pub fn main(repo: Dir, target: Dir) -> Result[(), Exit] waits {
     let Some((before, after)) = string.split_once(manifest, "sources: [") else {
         fail("missing client sources")
     }
-    let test = "\(before)sources: [(\"tests/peer.hirsel\", \"postgres\"),\(after)"
+    let Some((_, head)) = string.split_once(before, "root_package: ") else {
+        fail("missing root package")
+    }
+    let test = "pkg_v1.Workspace(members: [], root_package: \(head)sources: [(\"tests/peer.hirsel\", \"postgres\"),\(after)"
     result.unwrap(std.file.write(target, "hirsel.hdata", string.as_bytes(test)))
     result.unwrap(std.dir.create_dir(target, "tests"))
     let mut entries: List[std.dir.Entry] = list.new()
@@ -19,7 +22,7 @@ pub fn main(repo: Dir, target: Dir) -> Result[(), Exit] waits {
         let File = entry.kind else {
             continue
         }
-        if (string.ends_with(entry.name, ".hirsel") || entry.name == "hirsel.lock") {
+        if string.ends_with(entry.name, ".hirsel") {
             result
                 .unwrap(std.file.write(
                 target,

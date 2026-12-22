@@ -16,6 +16,20 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/bitpack@1", "std@1"],
         )),
+        ("local/postgres_live@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/live",
+            ),
+            edges: ["hirsel.ai/postgres@1", "std@1"],
+        )),
+        ("local/stage_peer@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/stage",
+            ),
+            edges: ["std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],

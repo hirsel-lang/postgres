@@ -13,7 +13,16 @@ peer. The [scripted TLS peer](tests/scripted_peer.py) checks the wire messages
 and connection behavior of a native client. Its certificate and password
 are test fixtures.
 
+The [live laws](tests/live/laws.hirsel) run against a PostgreSQL 17.12 container.
+The `setup` step in [laws.yml](.github/workflows/laws.yml) starts it.
+
+If the connection ends after a statement was sent and before its result
+arrived, the error is `OutcomeUnknown`. The server may have committed it.
+PostgreSQL answers `COMMIT` in a failed transaction by rolling back, and
+`execute` returns `Ok(0)`. Check `transaction(conn)` before committing.
+
 ```sh
 hirsel test . --all --frozen --grant Tasks --grant Env -j 2
 python3 tests/scripted_peer.py
+hirsel test tests/live --all --frozen --grant Net --grant Clock --grant Tasks
 ```

@@ -47,7 +47,10 @@ pub type ProtocolError =
 
 pub type Error =
     Protocol(ProtocolError)
+    /// The connection failed before the statement could run.
     | Network(NetError)
+    /// The deadline passed, or the connection ended after the statement was
+    /// sent and before its result arrived. The server may have committed it.
     | OutcomeUnknown(NetError)
     | EndOfStream
     | MissingAlpn

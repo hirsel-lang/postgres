@@ -20,11 +20,47 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
+      paths: |-
+        .
+        tests/live
       tests: |-
         . --grant Tasks --grant Env
+        tests/live --grant Net --grant Clock --grant Tasks
       required: |-
+        hirsel.ai/postgres@1/sim_tests/select_answer
+        hirsel.ai/postgres@1/sim_tests/fragmented_startup_error
+        hirsel.ai/postgres@1/sim_tests/eof_in_error_response
+        hirsel.ai/postgres@1/sim_tests/startup_ready_deadline
+        hirsel.ai/postgres@1/sim_tests/fatal_error_during_sync
+        hirsel.ai/postgres@1/sim_tests/comma_host_refused
+        hirsel.ai/postgres@1/sim_tests/exchange_deadline
+        hirsel.ai/postgres@1/sim_tests/parameters_and_diagnostics
+        hirsel.ai/postgres@1/sim_tests/fused_flights
+        hirsel.ai/postgres@1/sim_tests/bulk_rows_one_execute
         hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
-      floors: '{". --grant Tasks --grant Env":11}'
+        hirsel.ai/postgres@1/sim_tests/connection_lost_around_execute
+        local/postgres_live@1/laws/every_type_agrees_with_sql_literals
+        local/postgres_live@1/laws/known_dataset_streams_in_order
+        local/postgres_live@1/laws/large_values_and_limits
+        local/postgres_live@1/laws/transaction_boundaries
+        local/postgres_live@1/laws/server_error_after_rows
+        local/postgres_live@1/laws/cancellation_stops_the_statement
+        local/postgres_live@1/laws/connection_lost_during_commit_is_unknown
+        local/postgres_live@1/laws/terminated_statement_is_fatal
+        local/postgres_live@1/laws/starttls_and_wrong_password
+        local/postgres_live@1/laws/asynchronous_messages_between_rows
+      floors: '{". --grant Tasks --grant Env":12,"tests/live --grant Net --grant Clock --grant Tasks":10}'
+      setup: |
+        # PostgreSQL 17.12 for tests/live, reachable only from this host.
+        docker network create --internal --subnet 10.231.77.0/29 postgres-live
+        docker run -d --name postgres-live --network postgres-live --ip 10.231.77.2 \
+          -e POSTGRES_PASSWORD=pencil -v "$PWD/tests/live/tls:/fixture:ro" --entrypoint bash \
+          postgres@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf -euc '
+            install -o postgres -m 600 /fixture/server.key.pem /tmp/server.key
+            exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/fixture/server.pem \
+              -c ssl_key_file=/tmp/server.key -c synchronous_commit=local -c synchronous_standby_names=absent'
+        timeout 60 bash -c 'until docker exec postgres-live pg_isready -q -h 10.231.77.2; do sleep 0.5; done' ||
+          { docker logs postgres-live; exit 1; }
       corpus: |-
         . --grant Tasks --grant Env --exact hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
       corpus-required: |-

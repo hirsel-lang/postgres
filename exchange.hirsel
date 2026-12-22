@@ -36,6 +36,16 @@ fn drain_error(mut rows: Rows, mut s: Session, synced: bool) -> Result[bool, Err
     Error(Sql(take e))
 }
 
+// Execute has been sent, so the server may have committed the statement.
+fn lost(take e: Error) -> Error {
+    match take e {
+        EndOfStream => OutcomeUnknown(Reset),
+        Protocol(Truncated) => OutcomeUnknown(Tls(Truncated)),
+        Network(reason) => OutcomeUnknown(reason),
+        other => other,
+    }
+}
+
 fn start_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
     let until = rows.until
     // A named portal may survive error recovery. Close it before this Parse.
@@ -69,12 +79,13 @@ fn start_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
     } else {
         list.append(mut bind, b"H\x00\x00\x00\x04")
     }
-    send(mut s.writer, bind, until)?
+    // In a transaction block, a Bind that fails still leaves its portal behind.
+    s.portal_open = true
+    send(mut s.writer, bind, until) ?=> |e| lost(take e)
     drop(take bind)
-    if receive(mut s, mut rows.row.body, b"2E", until)? == b'E' {
+    if (receive(mut s, mut rows.row.body, b"2E", until) ?=> |e| lost(take e)) == b'E' {
         return drain_error(mut rows, mut s, synced)
     }
-    s.portal_open = true
     Ok(false)
 }
 
@@ -84,13 +95,13 @@ fn end_exchange(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
         let mut packet: Bytes = list.with_capacity(12 + string.byte_len(PORTAL))
         append_close(mut packet)
         list.append(mut packet, b"S\x00\x00\x00\x04")
-        send(mut s.writer, packet, until)?
+        send(mut s.writer, packet, until) ?=> |e| lost(take e)
     }
-    if receive(mut s, mut rows.row.body, b"3E", until)? == b'E' {
+    if (receive(mut s, mut rows.row.body, b"3E", until) ?=> |e| lost(take e)) == b'E' {
         return drain_error(mut rows, mut s, true)
     }
     s.portal_open = false
-    if receive(mut s, mut rows.row.body, b"ZE", until)? == b'E' {
+    if (receive(mut s, mut rows.row.body, b"ZE", until) ?=> |e| lost(take e)) == b'E' {
         return drain_error(mut rows, mut s, true)
     }
     ready(mut s, rows.row.body)?
@@ -111,7 +122,7 @@ fn advance(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
         } else {
             b"DCE"
         }
-        match receive(mut s, mut rows.row.body, expected, until)? {
+        match receive(mut s, mut rows.row.body, expected, until) ?=> |e| lost(take e) {
             b'D' => {
                 decode_row(mut rows.row, rows.columns)?
                 rows.phase = AfterRow

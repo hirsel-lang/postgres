@@ -1,0 +1,418 @@
+// The upstream cases in NOTICES.md leave out what this client does not offer:
+// COPY, simple queries, named statements, pipelining, MD5 and cleartext
+// passwords, and binary forms of char, name, oid, arrays and extension types.
+
+@test
+fn every_type_agrees_with_sql_literals(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    typed(mut conn, c, "bool", 16, "boolsend", "'t'", Bool(true))
+    typed(mut conn, c, "bool", 16, "boolsend", "'f'", Bool(false))
+    typed(mut conn, c, "bool", 16, "boolsend", "NULL", Null)
+    for x in [15001i16, -15001i16, 32767i16, -32768i16, 0i16] {
+        typed(mut conn, c, "int2", 21, "int2send", "'\(x)'", Int2(x))
+    }
+    typed(mut conn, c, "int2", 21, "int2send", "NULL", Null)
+    for x in [2147483548i32, -2147483548i32, 2147483647i32, -2147483648i32] {
+        typed(mut conn, c, "int4", 23, "int4send", "'\(x)'", Int4(x))
+    }
+    typed(mut conn, c, "int4", 23, "int4send", "NULL", Null)
+    for x in [
+        9223372036854775708i64,
+        -9223372036854775708i64,
+        9223372036854775807i64,
+        -9223372036854775808i64,
+    ] {
+        typed(mut conn, c, "int8", 20, "int8send", "'\(x)'", Int8(x))
+    }
+    typed(mut conn, c, "int8", 20, "int8send", "NULL", Null)
+    // IEEE 754 binary64 encodings of each literal.
+    typed(
+        mut conn,
+        c,
+        "float8",
+        701,
+        "float8send",
+        "'infinity'",
+        Float8(float.from_bits64(0x7ff0000000000000)),
+    )
+    typed(
+        mut conn,
+        c,
+        "float8",
+        701,
+        "float8send",
+        "'-infinity'",
+        Float8(float.from_bits64(0xfff0000000000000)),
+    )
+    typed(
+        mut conn,
+        c,
+        "float8",
+        701,
+        "float8send",
+        "'nan'",
+        Float8(float.from_bits64(0x7ff8000000000000)),
+    )
+    typed(
+        mut conn,
+        c,
+        "float8",
+        701,
+        "float8send",
+        "'-0'",
+        Float8(float.from_bits64(0x8000000000000000)),
+    )
+    typed(mut conn, c, "float8", 701, "float8send", "'5e-324'", Float8(float.from_bits64(1)))
+    typed(
+        mut conn,
+        c,
+        "float8",
+        701,
+        "float8send",
+        "'1.7976931348623157e308'",
+        Float8(float.from_bits64(0x7fefffffffffffff)),
+    )
+    typed(mut conn, c, "float8", 701, "float8send", "10000.55", Float8(10000.55))
+    typed(mut conn, c, "float8", 701, "float8send", "NULL", Null)
+    for x in ["hello world", "イロハニホヘト チリヌルヲ", "", "\u{10ffff}"] {
+        typed(mut conn, c, "text", 25, "textsend", "'\(x)'", Text(string.from(x)))
+        typed(mut conn, c, "varchar", 1043, "varcharsend", "'\(x)'", UntypedText(string.from(x)))
+    }
+    typed(mut conn, c, "text", 25, "textsend", "NULL", Null)
+    let mut raw: Bytes = list.new()
+    typed(mut conn, c, "bytea", 17, "byteasend", "''", Bytea(list.new()))
+    list.append(mut raw, b"\x00\x01\x02\x03\xfe\xff")
+    typed(mut conn, c, "bytea", 17, "byteasend", "'\\x00010203feff'", Bytea(take raw))
+    typed(mut conn, c, "bytea", 17, "byteasend", "NULL", Null)
+    // Types without a binary form here travel as PostgreSQL's canonical text.
+    for (
+        name,
+        oid,
+        text,
+    ) in [
+        ("numeric", 1700u32, "-12345678901234567890.000000001"),
+        ("uuid", 2950u32, "12345678-1234-5678-abcd-1234567890ab"),
+        ("date", 1082u32, "2026-12-22"),
+        ("timestamptz", 1184u32, "2026-12-22 13:14:15.123456+00"),
+        ("jsonb", 3802u32, "{\"a\": [1, null]}"),
+        ("int4[]", 1007u32, "{1,NULL,3}"),
+        ("float4", 700u32, "1.5"),
+    ] {
+        typed(mut conn, c, name, oid, "to_jsonb", "'\(text)'", UntypedText(string.from(text)))
+    }
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+/// The client computes each row from its number. The label lengths walk over
+/// every split of a row against the 16384-byte TLS record.
+@test
+fn known_dataset_streams_in_order(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let _ = run(
+        mut conn,
+        c,
+        "CREATE TEMP TABLE facts AS SELECT n::int4 AS id, n::int8 * n * n * 7919 AS big, repeat(chr(97 + n % 26), n % 2999) AS label, n / 8.0::float8 AS ratio, CASE WHEN n % 7 <> 0 THEN int4send(n) END AS raw FROM generate_series(1, 6000) n",
+    )
+    let mut rows = result
+        .unwrap(postgres.query(
+        mut conn,
+        "SELECT id, big, label, ratio, raw FROM facts ORDER BY id",
+        list.new(),
+        c,
+        soon(c),
+    ))
+    for id in 1i32 .. 6001 {
+        assert(result.unwrap(postgres.next(mut rows)))
+        let row = option.unwrap(postgres.row(rows))
+        let wide: i64 = int.widen(id)
+        let Some(postgres.Field(value: Int4(got_id), ..)) = postgres.field(row, 0) else {
+            fail("row \(id): id")
+        }
+        let Some(postgres.Field(value: Int8(big), ..)) = postgres.field(row, 1) else {
+            fail("row \(id): big")
+        }
+        let Some(postgres.Field(value: Float8(ratio), ..)) = postgres.field(row, 3) else {
+            fail("row \(id): ratio")
+        }
+        if got_id != id
+            || big != wide * wide * wide * 7919
+            || !float.eq(ratio * 8.0, float.from_int(id)) {
+            fail("row \(id): numbers")
+        }
+        let label = option.unwrap(postgres.data(row, 2))
+        let letter: u8 = int.narrow(97 + id % 26)
+        let length: u64 = int.narrow(id % 2999)
+        if list.len(label) != length {
+            fail("row \(id): label length")
+        }
+        for i in 0u64 .. length {
+            if label[i] != letter {
+                fail("row \(id): label")
+            }
+        }
+        match postgres.data(row, 4) {
+            None => assert(id % 7 == 0),
+            Some(raw) => {
+                let word: u32 = list.word_be(raw, 0)
+                let bits: u32 = int.truncate(id)
+                if list.len(raw) != 4 || word != bits || id % 7 == 0 {
+                    fail("row \(id): raw")
+                }
+            },
+        }
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+    assert(is_idle(conn))
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+/// The server hashes what it received, and the client hashes what it reads back.
+@test
+fn large_values_and_limits(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    for size in [16383u64, 16384u64, 16385u64, 65536u64, 1048576u64, 2090000u64] {
+        let value = blob(size)
+        let digest = std.sha256.hex(value)
+        let mut params: List[postgres.Param] = list.new()
+        list.push(mut params, Bytea(take value))
+        assert(answer(mut conn, c, "SELECT encode(sha256($1), 'hex')", params) == digest)
+        let mut rows = result.unwrap(postgres.query(mut conn, "SELECT $1", params, c, soon(c)))
+        assert(result.unwrap(postgres.next(mut rows)))
+        {
+            let row = option.unwrap(postgres.row(rows))
+            assert(std.sha256.hex(option.unwrap(postgres.data(row, 0))) == digest)
+        }
+        assert(!result.unwrap(postgres.next(mut rows)))
+        conn = postgres.finish(take rows)
+    }
+    let mut params: List[postgres.Param] = list.new()
+    list.push(mut params, Bytea(blob(2097152)))
+    match postgres.query(mut conn, "SELECT $1", params, c, soon(c)) {
+        Error(RequestTooLarge) => {},
+        _ => fail("a Bind over 2 MiB must be refused before it is sent"),
+    }
+    let mut columns = string.from("SELECT 0")
+    for _ in 1u64 .. 1024 {
+        string.push(mut columns, ",0")
+    }
+    assert(run(mut conn, c, columns) == 1)
+    // A DataRow of 2 MiB is 2 bytes of count, 4 of length and the value.
+    assert(run(mut conn, c, "SELECT convert_to(repeat('x', 2097146), 'UTF8')") == 1)
+    match postgres.execute(
+        mut conn,
+        "SELECT convert_to(repeat('x', 2097147), 'UTF8')",
+        list.new(),
+        c,
+        soon(c),
+    ) {
+        Error(Protocol(Length)) => {},
+        _ => fail("a DataRow over 2 MiB must be refused"),
+    }
+    assert(is_retired(conn))
+    let mut wide = open(n, c)
+    string.push(mut columns, ",0")
+    match postgres.execute(mut wide, columns, list.new(), c, soon(c)) {
+        Error(Protocol(Fields)) => {},
+        _ => fail("a row of 1025 fields must be refused"),
+    }
+    assert(is_retired(wide))
+}
+
+@test
+fn transaction_boundaries(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let mut other = open(n, c)
+    let _ = run(mut conn, c, "DROP TABLE IF EXISTS boundaries")
+    let _ = run(
+        mut conn,
+        c,
+        "CREATE TABLE boundaries (id int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    )
+    let count = "SELECT count(*)::text FROM boundaries"
+    let _ = run(mut conn, c, "BEGIN")
+    assert(run(mut conn, c, "INSERT INTO boundaries VALUES (1), (2)") == 2)
+    assert(ask(mut conn, c, count) == "2" && ask(mut other, c, count) == "0")
+    let _ = run(mut conn, c, "ROLLBACK")
+    assert(is_idle(conn) && ask(mut conn, c, count) == "0")
+
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "INSERT INTO boundaries VALUES (1)")
+    let _ = run(mut conn, c, "SAVEPOINT s")
+    let _ = run(mut conn, c, "INSERT INTO boundaries VALUES (2)")
+    assert(refused(mut conn, c, "SELECT 1/0") == "22012" && is_failed(conn))
+    assert(refused(mut conn, c, "SELECT 1") == "25P02" && is_failed(conn))
+    let _ = run(mut conn, c, "ROLLBACK TO s")
+    let _ = run(mut conn, c, "COMMIT")
+    assert(
+        is_idle(conn)
+            && ask(mut other, c, "SELECT string_agg(id::text, ',') FROM boundaries") == "1",
+    )
+
+    // The unique check runs at commit, so COMMIT itself is refused.
+    let _ = run(mut conn, c, "BEGIN")
+    assert(run(mut conn, c, "INSERT INTO boundaries VALUES (1), (3)") == 2)
+    assert(refused(mut conn, c, "COMMIT") == "23505" && is_idle(conn))
+    // The same refusal reaches a lone statement after its CommandComplete.
+    assert(refused(mut conn, c, "INSERT INTO boundaries VALUES (1), (4)") == "23505")
+    assert(ask(mut other, c, count) == "1")
+
+    // The lock waits for the closed connection's transaction to end.
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "INSERT INTO boundaries VALUES (5)")
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+    let _ = run(mut other, c, "BEGIN")
+    let _ = run(mut other, c, "LOCK TABLE boundaries")
+    assert(ask(mut other, c, count) == "1")
+    let _ = run(mut other, c, "DROP TABLE boundaries")
+    let _ = run(mut other, c, "COMMIT")
+}
+
+/// PostgreSQL can fail a statement after rows have reached the client.
+@test
+fn server_error_after_rows(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let mut rows = result
+        .unwrap(postgres.query(
+        mut conn,
+        "SELECT 1000 / (3000 - n) FROM generate_series(1, 5000) n",
+        list.new(),
+        c,
+        soon(c),
+    ))
+    for id in 1i32 .. 3000 {
+        assert(result.unwrap(postgres.next(mut rows)))
+        let Some(
+            postgres.Field(value: Int4(value), ..),
+        ) = postgres.field(option.unwrap(postgres.row(rows)), 0) else {
+            fail("row \(id)")
+        }
+        assert(value == 1000 / (3000 - id))
+    }
+    match postgres.next(mut rows) {
+        Error(Sql(e)) => assert(e.sqlstate == "22012"),
+        _ => fail("the division by zero must end the rows"),
+    }
+    conn = postgres.finish(take rows)
+    assert(is_idle(conn) && ask(mut conn, c, "SELECT 'usable'") == "usable")
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+@test
+fn cancellation_stops_the_statement(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut conn = open(n, c)
+    let pid = ask(mut conn, c, "SELECT pg_backend_pid()::text")
+    let mut rows = result
+        .unwrap(postgres.query(mut conn, "SELECT pg_sleep(600)", list.new(), c, soon(c)))
+    let token = result.unwrap(postgres.cancel_token(mut rows))
+    let job = task.spawn(
+        tasks,
+        bytes 16777216,
+        Canceller(net: n, clock: c, pid: take pid, token: take token),
+        cancel,
+    )
+    match postgres.next(mut rows) {
+        Error(Sql(e)) => assert(e.sqlstate == "57014"),
+        _ => fail("the server must report query_canceled"),
+    }
+    result.unwrap(task.join(take job))
+    assert(is_retired(postgres.finish(take rows)))
+}
+
+/// COMMIT is durable here but waits for a standby that never comes. Ending the
+/// backend then closes the connection with no reply, as a crash would.
+@test
+fn connection_lost_during_commit_is_unknown(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut conn = open(n, c)
+    let mut other = open(n, c)
+    let _ = run(mut other, c, "DROP TABLE IF EXISTS lost")
+    let _ = run(mut other, c, "CREATE TABLE lost (id int4)")
+    let pid = ask(mut conn, c, "SELECT pg_backend_pid()::text")
+    let _ = run(mut conn, c, "SET synchronous_commit = on")
+    let _ = run(mut conn, c, "BEGIN")
+    let _ = run(mut conn, c, "INSERT INTO lost VALUES (1)")
+    let job = task.spawn(
+        tasks,
+        bytes 16777216,
+        Killer(net: n, clock: c, pid: take pid, event: string.from("SyncRep")),
+        terminate,
+    )
+    match postgres.execute(mut conn, "COMMIT", list.new(), c, soon(c)) {
+        Error(OutcomeUnknown(_)) => {},
+        Error(
+            EndOfStream,
+        ) => fail("a commit with no reply was reported as an ordinary end of stream"),
+        _ => fail("a commit with no reply must be reported as unknown"),
+    }
+    result.unwrap(task.join(take job))
+    assert(is_retired(conn))
+    assert(ask(mut other, c, "SELECT count(*)::text FROM lost") == "1")
+    let _ = run(mut other, c, "DROP TABLE lost")
+}
+
+/// The server says it ended this statement, so its outcome is known.
+@test
+fn terminated_statement_is_fatal(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut conn = open(n, c)
+    let pid = ask(mut conn, c, "SELECT pg_backend_pid()::text")
+    let job = task.spawn(
+        tasks,
+        bytes 16777216,
+        Killer(net: n, clock: c, pid: take pid, event: string.from("PgSleep")),
+        terminate,
+    )
+    match postgres.execute(mut conn, "SELECT pg_sleep(600)", list.new(), c, soon(c)) {
+        Error(Fatal(e)) => assert(e.sqlstate == "57P01"),
+        _ => fail("the server must report admin_shutdown"),
+    }
+    result.unwrap(task.join(take job))
+    assert(is_retired(conn))
+}
+
+@test
+fn starttls_and_wrong_password(n: Net, c: Clock) waits {
+    let mut conn = result.unwrap(postgres.connect_starttls(n, trust(), config(c, "pencil")))
+    assert(
+        ask(mut conn, c, "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+            == "TLSv1.3",
+    )
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+    match postgres.connect(n, trust(), config(c, "pencil2")) {
+        Error(Fatal(e)) => assert(e.sqlstate == "28P01"),
+        _ => fail("the server must refuse a wrong password"),
+    }
+}
+
+/// Notices, notifications and parameter reports arrive between a statement's
+/// own messages.
+@test
+fn asynchronous_messages_between_rows(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let _ = run(mut conn, c, "LISTEN \"async-laws\"")
+    let _ = run(
+        mut conn,
+        c,
+        "CREATE FUNCTION pg_temp.loud(n int4) RETURNS int4 LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'row %', n; RETURN n; END $$",
+    )
+    let mut rows = result
+        .unwrap(postgres.query(
+        mut conn,
+        "SELECT pg_temp.loud(n), pg_notify('async-laws', n::text), set_config('application_name', 'n' || n, false) FROM generate_series(1, 50) n",
+        list.new(),
+        c,
+        soon(c),
+    ))
+    for id in 1i32 .. 51 {
+        assert(result.unwrap(postgres.next(mut rows)))
+        let Some(
+            postgres.Field(value: Int4(value), ..),
+        ) = postgres.field(option.unwrap(postgres.row(rows)), 0) else {
+            fail("row \(id)")
+        }
+        assert(value == id)
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+    assert(ask(mut conn, c, "SELECT current_setting('application_name')") == "n50")
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}

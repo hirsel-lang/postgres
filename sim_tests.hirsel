@@ -10,6 +10,8 @@ type Script: key + send =
     | ParameterDiagnostics
     | FlightFusion
     | BulkRows
+    | LostBeforeExecute
+    | LostAfterExecute
 
 type Link: send {
     port: Served[NetOp],
@@ -295,10 +297,13 @@ fn peer(take input: Peer) waits {
             send_frame(mut writer, b'E', b"VERROR\0C22P02\0Minvalid input syntax for type uuid\0\0")
             expect_frame(mut reader, b'S', b"")
             send_frame(mut writer, b'Z', b"I")
+            // The failed Bind may have left its portal, so the next statement closes it.
+            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
             // NoData needs two response flights. The second includes Sync.
             expect_frame(mut reader, b'P', b"\0UPDATE items SET n = 10\0\0\0")
             expect_frame(mut reader, b'D', b"S\0")
             expect_frame(mut reader, b'H', b"")
+            send_frame(mut writer, b'3', b"")
             send_frame(mut writer, b'1', b"")
             send_frame(mut writer, b't', b"\0\0")
             send_frame(mut writer, b'n', b"")
@@ -360,6 +365,36 @@ fn peer(take input: Peer) waits {
             send_frame(mut writer, b'3', b"")
             send_frame(mut writer, b'Z', b"I")
             expect_frame(mut reader, b'X', b"")
+        },
+        LostBeforeExecute => {
+            authenticate(mut reader, mut writer)
+            send_frame(mut writer, b'Z', b"I")
+            expect_frame(mut reader, b'P', b"\0COMMIT\0\0\0")
+            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'H', b"")
+            drop(take writer)
+            expect_eof(mut reader)
+            return
+        },
+        LostAfterExecute => {
+            authenticate(mut reader, mut writer)
+            send_frame(mut writer, b'Z', b"I")
+            expect_frame(mut reader, b'P', b"\0COMMIT\0\0\0")
+            expect_frame(mut reader, b'D', b"S\0")
+            expect_frame(mut reader, b'H', b"")
+            send_frame(mut writer, b'1', b"")
+            send_frame(mut writer, b't', b"\0\0")
+            send_frame(mut writer, b'n', b"")
+            expect_frame(mut reader, b'B', b"hirsel_rows\0\0\0\0\0\0\0\0")
+            expect_frame(mut reader, b'E', b"hirsel_rows\0\0\0\0\0")
+            expect_frame(mut reader, b'C', b"Phirsel_rows\0")
+            expect_frame(mut reader, b'S', b"")
+            // The stream ends inside CommandComplete.
+            send_frame(mut writer, b'2', b"")
+            send_all(mut writer, b"C\x00\x00\x00\x0bCOM")
+            drop(take writer)
+            expect_eof(mut reader)
+            return
         },
         CommaHost => return,
     }
@@ -559,6 +594,23 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             conn = postgres.finish(take rows)
             result.unwrap(postgres.close(take conn, clock, deadline))
         },
+        LostBeforeExecute => {
+            let mut conn = result.unwrap(take opened)
+            match postgres.execute(mut conn, "COMMIT", list.new(), clock, DEADLINE + 10) {
+                Error(EndOfStream) => {},
+                _ => fail("a statement that was never executed has a known outcome"),
+            }
+        },
+        LostAfterExecute => {
+            let mut conn = result.unwrap(take opened)
+            match postgres.execute(mut conn, "COMMIT", list.new(), clock, DEADLINE + 10) {
+                Error(OutcomeUnknown(_)) => {},
+                _ => fail("a commit cut off inside its reply has an unknown outcome"),
+            }
+            if let Some(_) = postgres.transaction(conn) {
+                fail("a lost connection must be retired")
+            }
+        },
         SelectAnswer => {
             let mut conn = result.unwrap(take opened)
             if own_deadline {
@@ -672,5 +724,13 @@ fn bulk_rows_one_execute(tasks: Tasks, e: Env) -> Result[(), ()] waits {
 fn error_response_field_precedence(tasks: Tasks, e: Env) -> Result[(), ()] waits {
     simulate(tasks, test_seed(e), RichDiagnostic, false)
     simulate(tasks, test_seed(e), PositionOverflow, false)
+    Ok(())
+}
+
+/// Only a loss after Execute leaves the statement's outcome unknown.
+@test
+fn connection_lost_around_execute(tasks: Tasks, e: Env) -> Result[(), ()] waits {
+    simulate(tasks, test_seed(e), LostAfterExecute, false)
+    simulate(tasks, test_seed(e), LostBeforeExecute, false)
     Ok(())
 }

@@ -1,4 +1,4 @@
-pkg_v1.Package(
+pkg_v1.Workspace(members: ["tests/live", "tests/stage"], root_package: Some(Package(
     name: "hirsel.ai/postgres",
     version: "1.0.2",
     min_hirsel: "0.5.0",
@@ -23,4 +23,4 @@ pkg_v1.Package(
         grants: [Tasks, Env(["HIRSEL_TEST_SIM_SEED"])],
         runs: [],
     )),
-)
+)))
