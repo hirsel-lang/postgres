@@ -1,14 +1,15 @@
 // pgbench's select-only script through the client, one statement at a time on
 // each connection:
 //   select CONNECTIONS SECONDS ACCOUNTS
+// The first connection runs in the main unit and each other one in its own.
 // The accounts must hold abalance = aid * 7919 % 99991, and every answer is
-// checked. Compare with `pgbench -S -M extended` over TLS.
+// checked. Compare with `pgbench -S -M prepared` over TLS.
 const ROOTS: String =
     "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVOgAwIBAgIUDh/lO4xOJITHiNKhJQBSSDOLPiYwCgYIKoZIzj0EAwIw\nJDEiMCAGA1UEAwwZSGlyc2VsIFBvc3RncmVTUUwgdGVzdCBDQTAeFw0yNjEyMjIx\nMzQ2MjZaFw00NjEyMTcxMzQ2MjZaMCQxIjAgBgNVBAMMGUhpcnNlbCBQb3N0Z3Jl\nU1FMIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARpmr5sdo7y0whn\nKBLF7yyT0cUHdxIuSTIjdYldGb7mHeJP6ExEfzuHEc/VBRUNyC0qWGFqqV35NpWz\nAsHxguuLo2MwYTAdBgNVHQ4EFgQU54JIu6Olrythgbw3p3bWIUcs7vAwHwYDVR0j\nBBgwFoAU54JIu6Olrythgbw3p3bWIUcs7vAwDwYDVR0TAQH/BAUwAwEB/zAOBgNV\nHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgZHm2sEjb7PkzsYSgDBF1b9ST\n9KxJVzrmyicTKAW0GvsCIDrkh53T10ToXFyHsQygkzZVT5mpLgaEW4Vw0IBg9uEQ\n-----END CERTIFICATE-----\n"
 
 const SECOND: u64 = 1000000000
 
-type Client: send {
+type Client: cross {
     net: Net,
     clock: Clock,
     seed: u64,
@@ -16,7 +17,7 @@ type Client: send {
     until: u64
 }
 
-type Load {
+type Load: cross {
     selects: u64,
     busy: u64
 }
@@ -89,19 +90,21 @@ pub fn main(n: Net, c: Clock, tasks: Tasks, args_: Args, output: Stdout) -> Resu
     let until = host.mono_ns(c) + number(args_, 1) * SECOND
     let accounts = number(args_, 2)
     let mut jobs: List[Task[Load]] = list.new()
-    for i in 0u64 .. connections {
+    for i in 1u64 .. connections {
         list.push(
             mut jobs,
-            task.spawn(
+            result
+                .unwrap(task.spawn_unit(
                 tasks,
                 bytes 16777216,
                 Client(net: n, clock: c, seed: i + 1, accounts, until),
                 client,
-            ),
+            )),
         )
     }
-    let mut selects = 0u64
-    let mut busy = 0u64
+    let first = client(Client(net: n, clock: c, seed: 1, accounts, until))
+    let mut selects = first.selects
+    let mut busy = first.busy
     while let Some(take job) = list.pop(mut jobs) {
         let load = result.unwrap(task.join(take job))
         selects += load.selects
