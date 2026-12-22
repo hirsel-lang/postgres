@@ -1,0 +1,120 @@
+// pgbench's select-only script through the client, one statement at a time on
+// each connection:
+//   select CONNECTIONS SECONDS ACCOUNTS
+// The accounts must hold abalance = aid * 7919 % 99991, and every answer is
+// checked. Compare with `pgbench -S -M extended` over TLS.
+const ROOTS: String =
+    "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVOgAwIBAgIUDh/lO4xOJITHiNKhJQBSSDOLPiYwCgYIKoZIzj0EAwIw\nJDEiMCAGA1UEAwwZSGlyc2VsIFBvc3RncmVTUUwgdGVzdCBDQTAeFw0yNjEyMjIx\nMzQ2MjZaFw00NjEyMTcxMzQ2MjZaMCQxIjAgBgNVBAMMGUhpcnNlbCBQb3N0Z3Jl\nU1FMIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARpmr5sdo7y0whn\nKBLF7yyT0cUHdxIuSTIjdYldGb7mHeJP6ExEfzuHEc/VBRUNyC0qWGFqqV35NpWz\nAsHxguuLo2MwYTAdBgNVHQ4EFgQU54JIu6Olrythgbw3p3bWIUcs7vAwHwYDVR0j\nBBgwFoAU54JIu6Olrythgbw3p3bWIUcs7vAwDwYDVR0TAQH/BAUwAwEB/zAOBgNV\nHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgZHm2sEjb7PkzsYSgDBF1b9ST\n9KxJVzrmyicTKAW0GvsCIDrkh53T10ToXFyHsQygkzZVT5mpLgaEW4Vw0IBg9uEQ\n-----END CERTIFICATE-----\n"
+
+const SECOND: u64 = 1000000000
+
+type Client: send {
+    net: Net,
+    clock: Clock,
+    seed: u64,
+    accounts: u64,
+    until: u64
+}
+
+type Load {
+    selects: u64,
+    busy: u64
+}
+
+fn connect(n: Net, c: Clock, seed: u64) -> postgres.Conn waits {
+    let mut pem: Bytes = list.new()
+    list.append(mut pem, string.as_bytes(ROOTS))
+    result
+        .unwrap(postgres.connect(
+        n,
+        Roots(take pem),
+        postgres.Config(
+            host: string.from("10.231.77.2"),
+            port: 5432,
+            user: string.from("postgres"),
+            database: string.from("postgres"),
+            password: result
+                .unwrap(secret.seal(
+                string.into_bytes(string.from("pencil")),
+                "tls_send(10.231.77.2)",
+            )),
+            random: provide.random(host.mono_ns(c) + seed),
+            clock: c,
+            deadline: host.mono_ns(c) + 20 * SECOND,
+        ),
+    ))
+}
+
+fn client(take input: Client) -> Load waits {
+    let Client(net: n, clock: c, seed, accounts, until) = take input
+    let mut conn = connect(n, c, seed)
+    let mut x = seed
+    let mut selects = 0u64
+    let start = host.mono_ns(c)
+    let mut now = start
+    while now < until {
+        x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+        let aid: i64 = int.narrow((x >> 33) % accounts + 1)
+        let mut params: List[postgres.Param] = list.with_capacity(1)
+        list.push(mut params, Int4(int.narrow(aid)))
+        let mut rows = result
+            .unwrap(postgres.query(
+            mut conn,
+            "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+            params,
+            c,
+            now + 20 * SECOND,
+        ))
+        assert(result.unwrap(postgres.next(mut rows)))
+        let Some(
+            postgres.Field(value: Int4(balance), ..),
+        ) = postgres.field(option.unwrap(postgres.row(rows)), 0) else {
+            fail("account \(aid) has no int4 balance")
+        }
+        let got: i64 = int.widen(balance)
+        if got != aid * 7919 % 99991 {
+            fail("account \(aid) has the wrong balance")
+        }
+        assert(!result.unwrap(postgres.next(mut rows)))
+        conn = postgres.finish(take rows)
+        selects += 1
+        now = host.mono_ns(c)
+    }
+    result.unwrap(postgres.close(take conn, c, now + SECOND))
+    Load(selects, busy: now - start)
+}
+
+pub fn main(n: Net, c: Clock, tasks: Tasks, args_: Args, output: Stdout) -> Result[(), Exit] waits {
+    let connections = number(args_, 0)
+    let until = host.mono_ns(c) + number(args_, 1) * SECOND
+    let accounts = number(args_, 2)
+    let mut jobs: List[Task[Load]] = list.new()
+    for i in 0u64 .. connections {
+        list.push(
+            mut jobs,
+            task.spawn(
+                tasks,
+                bytes 16777216,
+                Client(net: n, clock: c, seed: i + 1, accounts, until),
+                client,
+            ),
+        )
+    }
+    let mut selects = 0u64
+    let mut busy = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        let load = result.unwrap(task.join(take job))
+        selects += load.selects
+        busy += load.busy
+    }
+    let rate = selects * connections * SECOND / busy
+    result
+        .unwrap(stdout.write(
+        output, "selects \(selects) per_second \(rate) mean_ns \(busy / selects)\n",
+    ))
+    Ok(())
+}
+
+fn number(args_: Args, i: u64) -> u64 {
+    result.unwrap(std.int.parse_uint(option.unwrap(args.get(args_, i)), 10))
+}

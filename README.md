@@ -15,6 +15,9 @@ are test fixtures.
 
 The [live laws](tests/live/laws.hirsel) run against a PostgreSQL 17.12 container.
 The `setup` step in [laws.yml](.github/workflows/laws.yml) starts it.
+[tests/select](tests/select/main.hirsel) is pgbench's select-only script through
+this client. It checks every answer. The client takes three round trips per
+query, where `pgbench -M extended` takes one.
 
 If the connection ends after a statement was sent and before its result
 arrived, the error is `OutcomeUnknown`. The server may have committed it.

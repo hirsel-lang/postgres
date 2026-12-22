@@ -23,6 +23,7 @@ jobs:
       paths: |-
         .
         tests/live
+        tests/select
       tests: |-
         . --grant Tasks --grant Env
         tests/live --grant Net --grant Clock --grant Tasks
