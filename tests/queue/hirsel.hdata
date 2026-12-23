@@ -1,0 +1,21 @@
+pkg_v1.Package(
+    name: "local/postgres_queue",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("postgres", Path(package: "hirsel.ai/postgres", major: 1, path: "../..", authority: [Net, Random, Secret])),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    program: Some(Program(grants: Some([
+        Args,
+        Clock,
+        HostExec,
+        Net(Connect(cidr: "10.231.77.2/32", first_port: 5432, last_port: 5432)),
+        Net(Tls("10.231.77.2 5432-5432 Roots=sha256:194ffea51975acc0c0bca405bee509b68a037da0f575989f37be3f1aa12ef2c2")),
+        Stdout,
+        Tasks,
+    ]))),
+    build: Some(Build(root_limit: Some(1073741824))),
+)

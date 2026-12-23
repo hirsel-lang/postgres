@@ -17,6 +17,7 @@ The [live laws](tests/live/laws.hirsel) run against a PostgreSQL 17.12 container
 The `setup` step in [laws.yml](.github/workflows/laws.yml) starts it.
 [tests/select](tests/select/main.hirsel) is pgbench's select-only script through
 this client. It checks every answer.
+[tests/queue](tests/queue/README.md) is a job queue claimed with `SKIP LOCKED`.
 
 `bool`, `int2`, `int4`, `int8`, `float8`, `text`, `bytea`, `uuid`,
 `timestamptz` and `jsonb` have typed parameters and values. A `timestamptz` in
@@ -24,6 +25,10 @@ the years 0 to 9999 is a `std.time.Timestamp`; the infinities and instants
 further away have their own cases. A parameter finer than a microsecond is
 refused. A `jsonb` value is the server's JSON text. Other types travel as
 PostgreSQL's text: pass `UntypedText` and read `OtherText`.
+
+To stop waiting for a row lock, set PostgreSQL's `lock_timeout` or use a
+`cancel_token`. After `lock_timeout` the connection stays usable. A connection
+that issued a cancel token is not used again.
 
 A connection keeps up to 64 statements prepared. The first use of a statement
 takes two round trips and later uses take one. A statement with an

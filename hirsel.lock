@@ -23,6 +23,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/postgres@1", "std@1"],
         )),
+        ("local/postgres_queue@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/queue",
+            ),
+            edges: ["hirsel.ai/postgres@1", "std@1"],
+        )),
         ("local/postgres_select@1", LockRow(
             kind: Member(
                 version: "1.0.0",

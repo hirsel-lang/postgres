@@ -460,7 +460,13 @@ fn cancellation_stops_the_statement(n: Net, c: Clock, tasks: Tasks) waits {
     let job = task.spawn(
         tasks,
         bytes 16777216,
-        Canceller(net: n, clock: c, pid: take pid, token: take token),
+        Canceller(
+            net: n,
+            clock: c,
+            pid: take pid,
+            event: string.from("PgSleep"),
+            token: take token,
+        ),
         cancel,
     )
     match postgres.next(mut rows) {
@@ -702,4 +708,163 @@ fn kept_statements_are_bounded(n: Net, c: Clock) waits {
         "SELECT (generic_plans + custom_plans)::text FROM pg_prepared_statements WHERE statement LIKE 'SELECT _often_'"
     assert(ask(mut conn, c, often) == "300")
     result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+/// Two sessions take the first job no other session has locked. Capital letters
+/// commit, and s and t take shared locks. Each digit is the job a step got.
+@test
+fn skip_locked_in_two_sessions(n: Net, c: Clock) waits {
+    let mut one = open(n, c)
+    let mut two = open(n, c)
+    jobs(mut one, c, "skipped")
+    for (
+        steps,
+        expected,
+    ) in [
+        ("aaAbbB", "1111"),
+        ("aabAbB", "1121"),
+        ("aabbAB", "1122"),
+        ("aabbBA", "1122"),
+        ("abaAbB", "1211"),
+        ("ababAB", "1212"),
+        ("ababBA", "1212"),
+        ("abbaAB", "1221"),
+        ("abbaBA", "1221"),
+        ("abbBaA", "1221"),
+        ("baaAbB", "1221"),
+        ("baabAB", "1221"),
+        ("baabBA", "1221"),
+        ("babaAB", "1212"),
+        ("babaBA", "1212"),
+        ("babBaA", "1211"),
+        ("bbaaAB", "1122"),
+        ("bbaaBA", "1122"),
+        ("bbaBaA", "1121"),
+        ("bbBaaA", "1111"),
+        ("stbAB", "112"),
+        ("tsbAB", "112"),
+        ("tbsAB", "112"),
+    ] {
+        let _ = run(mut one, c, "BEGIN")
+        let _ = run(mut two, c, "BEGIN")
+        let mut got = string.new()
+        for step in string.as_bytes(steps) {
+            match step {
+                b'a' => string.push(mut got, ask(mut one, c, claim("skipped", "UPDATE"))),
+                b'b' => string.push(mut got, ask(mut two, c, claim("skipped", "UPDATE"))),
+                b's' => string.push(mut got, ask(mut one, c, claim("skipped", "SHARE"))),
+                b't' => string.push(mut got, ask(mut two, c, claim("skipped", "SHARE"))),
+                b'A' => {
+                    let _ = run(mut one, c, "COMMIT")
+                },
+                _ => {
+                    let _ = run(mut two, c, "COMMIT")
+                },
+            }
+        }
+        if got != expected {
+            fail("\(steps) got \(got)")
+        }
+    }
+    // With both jobs locked there is no row, and that is not an error.
+    let _ = run(mut one, c, "BEGIN")
+    let _ = run(mut one, c, "SELECT id FROM skipped FOR UPDATE")
+    assert(run(mut two, c, claim("skipped", "UPDATE")) == 0 && is_idle(two))
+    let _ = run(mut one, c, "COMMIT")
+    let _ = run(mut one, c, "DROP TABLE skipped")
+}
+
+/// One session waits for the first job while another skips it.
+@test
+fn a_waiting_session_gets_the_released_job(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut holder = open(n, c)
+    let mut other = open(n, c)
+    jobs(mut holder, c, "awaited")
+    for (ending, expected) in [("ROLLBACK", "new"), ("COMMIT", "held")] {
+        let _ = run(mut holder, c, "BEGIN")
+        assert(run(mut holder, c, "UPDATE awaited SET status = 'held' WHERE id = 1") == 1)
+        let job = task.spawn(tasks, bytes 16777216, Waiter(net: n, clock: c), wait_for_job)
+        await_backend(
+            mut other,
+            c,
+            "(SELECT pid FROM pg_stat_activity WHERE application_name = 'waiter')",
+            "transactionid",
+        )
+        assert(ask(mut other, c, claim("awaited", "UPDATE")) == "2")
+        let _ = run(mut holder, c, ending)
+        assert(result.unwrap(task.join(take job)) == expected)
+    }
+    let _ = run(mut holder, c, "DROP TABLE awaited")
+}
+
+/// A claim that never commits leaves both jobs as they were, for anyone.
+@test
+fn an_unfinished_claim_is_undone(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut holder = open(n, c)
+    let mut other = open(n, c)
+    jobs(mut other, c, "undone")
+    for ending in ["rollback", "timeout", "cancel", "lost"] {
+        let mut conn = open(n, c)
+        let pid = ask(mut conn, c, "SELECT pg_backend_pid()::text")
+        let _ = run(mut holder, c, "BEGIN")
+        let _ = run(mut holder, c, "SELECT id FROM undone WHERE id = 1 FOR UPDATE")
+        let _ = run(mut conn, c, "BEGIN")
+        assert(run(mut conn, c, "UPDATE undone SET status = 'taken' WHERE id = 2") == 1)
+        let wait = "UPDATE undone SET status = 'taken' WHERE id = 1"
+        match ending {
+            "rollback" => {
+                let _ = run(mut conn, c, "ROLLBACK")
+                assert(is_idle(conn))
+            },
+            // The server gives up the wait, and the connection stays usable.
+            "timeout" => {
+                let _ = run(mut conn, c, "SET LOCAL lock_timeout = '20ms'")
+                assert(refused(mut conn, c, wait) == "55P03" && is_failed(conn))
+                let _ = run(mut conn, c, "ROLLBACK")
+                assert(is_idle(conn))
+            },
+            "cancel" => {
+                let mut rows = result.unwrap(postgres.query(mut conn, wait, list.new(), c, soon(c)))
+                let token = result.unwrap(postgres.cancel_token(mut rows))
+                let job = task.spawn(
+                    tasks,
+                    bytes 16777216,
+                    Canceller(
+                        net: n,
+                        clock: c,
+                        pid: string.from(pid),
+                        event: string.from("transactionid"),
+                        token: take token,
+                    ),
+                    cancel,
+                )
+                match postgres.next(mut rows) {
+                    Error(Sql(e)) => assert(e.sqlstate == "57014"),
+                    _ => fail("the server must report the cancelled lock wait"),
+                }
+                result.unwrap(task.join(take job))
+                conn = postgres.finish(take rows)
+                assert(is_retired(conn))
+            },
+            // The connection ends between two statements of the transaction.
+            _ => {
+                assert(
+                    ask(mut other, c, "SELECT pg_terminate_backend(\(pid), 10000)::text") == "true",
+                )
+                match postgres.execute(mut conn, "COMMIT", list.new(), c, soon(c)) {
+                    Ok(_) => fail("a commit on a lost connection must not succeed"),
+                    Error(_) => assert(is_retired(conn)),
+                }
+            },
+        }
+        // The holder's own lock is untouched. This waits for the server to end
+        // the retired connection's transaction.
+        let _ = run(mut other, c, "BEGIN")
+        assert(ask(mut other, c, "SELECT status FROM undone WHERE id = 2 FOR UPDATE") == "new")
+        assert(ask(mut other, c, claim("undone", "UPDATE")) == "2")
+        let _ = run(mut other, c, "COMMIT")
+        let _ = run(mut holder, c, "COMMIT")
+        assert(ask(mut other, c, claim("undone", "UPDATE")) == "1")
+    }
+    let _ = run(mut other, c, "DROP TABLE undone")
 }

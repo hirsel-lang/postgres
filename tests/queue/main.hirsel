@@ -1,0 +1,605 @@
+// A job queue at a fixed rate, claimed with SKIP LOCKED:
+//   queue prepare         create the tables, and refuse a server that does not sync commits
+//   queue run shared      8 workers on one queue
+//   queue run split       8 queues with a worker each
+//   queue kill PROGRAM    8 worker processes on one queue, killed 60 times
+//   queue check           every job is done once with the right result
+// Restart the server before `check`. README.md states the workload.
+const ROOTS: String =
+    "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVOgAwIBAgIUDh/lO4xOJITHiNKhJQBSSDOLPiYwCgYIKoZIzj0EAwIw\nJDEiMCAGA1UEAwwZSGlyc2VsIFBvc3RncmVTUUwgdGVzdCBDQTAeFw0yNjEyMjIx\nMzQ2MjZaFw00NjEyMTcxMzQ2MjZaMCQxIjAgBgNVBAMMGUhpcnNlbCBQb3N0Z3Jl\nU1FMIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARpmr5sdo7y0whn\nKBLF7yyT0cUHdxIuSTIjdYldGb7mHeJP6ExEfzuHEc/VBRUNyC0qWGFqqV35NpWz\nAsHxguuLo2MwYTAdBgNVHQ4EFgQU54JIu6Olrythgbw3p3bWIUcs7vAwHwYDVR0j\nBBgwFoAU54JIu6Olrythgbw3p3bWIUcs7vAwDwYDVR0TAQH/BAUwAwEB/zAOBgNV\nHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgZHm2sEjb7PkzsYSgDBF1b9ST\n9KxJVzrmyicTKAW0GvsCIDrkh53T10ToXFyHsQygkzZVT5mpLgaEW4Vw0IBg9uEQ\n-----END CERTIFICATE-----\n"
+
+const SECOND: u64 = 1000000000
+
+const MILLI: u64 = 1000000
+
+const JOBS: u64 = 17500
+
+const WARM: u64 = 2500
+
+const WORKERS: u64 = 8
+
+const PERIOD: u64 = 2000000
+
+const KILLS: u64 = 60
+
+const CLAIM: String =
+    "WITH expired AS MATERIALIZED (SELECT id, lease_until FROM queue_jobs WHERE queue = $1 AND state = 1 AND lease_until <= now() ORDER BY lease_until FOR UPDATE SKIP LOCKED LIMIT 1), fresh AS MATERIALIZED (SELECT id, lease_until FROM queue_jobs WHERE queue = $1 AND state = 0 AND NOT EXISTS (SELECT FROM expired) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE queue_jobs j SET state = 1, fence = j.fence + 1, worker = $2, lease_until = clock_timestamp() + interval '1 second' FROM (SELECT * FROM expired UNION ALL SELECT * FROM fresh) p WHERE j.id = p.id RETURNING j.id, j.fence, j.payload, (extract(epoch FROM clock_timestamp() - p.lease_until) * 1000000)::int8"
+
+const RENEW: String =
+    "UPDATE queue_jobs SET lease_until = clock_timestamp() + interval '1 second' WHERE id = $1 AND fence = $2 AND state = 1"
+
+const COMPLETE: String =
+    "WITH done AS (UPDATE queue_jobs SET state = 2 WHERE id = $1 AND fence = $2 AND state = 1 RETURNING id) INSERT INTO queue_results SELECT id, $3, $4 FROM done"
+
+const FINISHED: String =
+    "SELECT CASE WHEN EXISTS (SELECT FROM queue_jobs WHERE id = 17500) THEN (SELECT count(*) = 17500 FROM queue_results) ELSE false END::text"
+
+type Input: cross {
+    net: Net,
+    clock: Clock,
+    worker: u64,
+    queue: u64,
+    start: u64,
+    hold: u64,
+    abandon: bool
+}
+
+type Tally: cross {
+    commits: u64,
+    renewals: u64,
+    again: u64,
+    refused: u64,
+    lost: u64,
+    in_time: u64,
+    last_first: u64,
+    waits: List[u64]
+}
+
+type Produced: cross {
+    late_max: u64,
+    late_sum: u64
+}
+
+type Job {
+    id: i64,
+    fence: i64,
+    payload: Bytes,
+    /// Microseconds from the former lease's end to this claim.
+    after: Option[i64]
+}
+
+type Held {
+    id: i64,
+    fence: i64,
+    from: u64
+}
+
+fn connect(n: Net, c: Clock, seed: u64) -> postgres.Conn waits {
+    let mut pem: Bytes = list.new()
+    list.append(mut pem, string.as_bytes(ROOTS))
+    result
+        .unwrap(postgres.connect(
+        n,
+        Roots(take pem),
+        postgres.Config(
+            host: string.from("10.231.77.2"),
+            port: 5432,
+            user: string.from("postgres"),
+            database: string.from("postgres"),
+            password: result
+                .unwrap(secret.seal(
+                string.into_bytes(string.from("pencil")),
+                "tls_send(10.231.77.2)",
+            )),
+            random: provide.random(host.mono_ns(c) + seed),
+            clock: c,
+            deadline: host.mono_ns(c) + 20 * SECOND,
+        ),
+    ))
+}
+
+fn change(
+    mut conn: postgres.Conn,
+    c: Clock,
+    sql: String,
+    params: List[postgres.Param],
+) -> i64 waits {
+    result.unwrap(postgres.execute(mut conn, sql, params, c, host.mono_ns(c) + 20 * SECOND))
+}
+
+// The text of a one-column answer, or None without a row.
+fn ask(mut conn: postgres.Conn, c: Clock, sql: String) -> Option[String] waits {
+    let mut rows = result
+        .unwrap(postgres.query(mut conn, sql, list.new(), c, host.mono_ns(c) + 20 * SECOND))
+    let mut answer: Option[String] = None
+    while result.unwrap(postgres.next(mut rows)) {
+        let mut text: Bytes = list.new()
+        list.append(mut text, option.unwrap(postgres.data(option.unwrap(postgres.row(rows)), 0)))
+        answer = Some(result.unwrap(string.from_utf8(take text)))
+    }
+    conn = postgres.finish(take rows)
+    take answer
+}
+
+fn due(start: u64, id: u64) -> u64 {
+    start + id * PERIOD
+}
+
+fn sleep_until(c: Clock, at: u64) waits {
+    if host.mono_ns(c) < at {
+        let _ = host.wait_until(c, at)
+    }
+}
+
+fn produce(take input: Input) -> Produced waits {
+    let Input(net: n, clock: c, queue: queues, start, ..) = take input
+    let mut conn = connect(n, c, 1000)
+    let mut late_max = 0u64
+    let mut late_sum = 0u64
+    for id in 1u64 .. JOBS + 1 {
+        let digest = std.sha256.hex(string.as_bytes("\(id)"))
+        let mut params: List[postgres.Param] = list.with_capacity(3)
+        list.push(mut params, Int8(int.narrow(id)))
+        list.push(mut params, Int4(int.narrow(id % queues)))
+        list.push(mut params, Text("\(digest)\(digest)\(digest)\(digest)"))
+        sleep_until(c, due(start, id))
+        let late = host.mono_ns(c) - due(start, id)
+        late_max = order.max(late_max, late)
+        late_sum += late
+        assert(
+            change(
+                mut conn,
+                c,
+                "INSERT INTO queue_jobs (id, queue, payload) VALUES ($1, $2, $3)",
+                params,
+            )
+                == 1,
+        )
+    }
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+    Produced(late_max, late_sum)
+}
+
+fn claim(mut conn: postgres.Conn, c: Clock, params: List[postgres.Param]) -> Option[Job] waits {
+    let sent = host.mono_ns(c)
+    let mut rows = result.unwrap(postgres.query(mut conn, CLAIM, params, c, sent + 20 * SECOND))
+    if !result.unwrap(postgres.next(mut rows)) {
+        conn = postgres.finish(take rows)
+        return None
+    }
+    let mut payload: Bytes = list.with_capacity(256)
+    let (id, fence, after) = {
+        let row = option.unwrap(postgres.row(rows))
+        list.append(mut payload, option.unwrap(postgres.data(row, 2)))
+        let after = match option.unwrap(postgres.field(row, 3)).value {
+            Int8(x) => Some(x),
+            _ => None,
+        }
+        (int8(row, 0), int8(row, 1), after)
+    }
+    assert(!result.unwrap(postgres.next(mut rows)))
+    conn = postgres.finish(take rows)
+    // The server read its clock before the commit. The whole round trip is
+    // added, so the interval is never too short.
+    let trip: i64 = int.narrow((host.mono_ns(c) - sent) / 1000)
+    let until_commit = match after {
+        Some(x) => Some(x + trip),
+        None => None,
+    }
+    Some(Job(id, fence, payload: take payload, after: until_commit))
+}
+
+fn int8(row: postgres.Row, column: u64) -> i64 {
+    match option.unwrap(postgres.field(row, column)).value {
+        Int8(x) => x,
+        _ => fail("column \(column) must be an int8"),
+    }
+}
+
+fn complete(mut conn: postgres.Conn, c: Clock, job: Job) -> bool waits {
+    let mut params = owned(job.id, job.fence)
+    list.push(mut params, Text(std.sha256.hex(job.payload)))
+    match job.after {
+        Some(x) => list.push(mut params, Int8(x)),
+        None => list.push(mut params, Null),
+    }
+    change(mut conn, c, COMPLETE, params) == 1
+}
+
+fn owned(id: i64, fence: i64) -> List[postgres.Param] {
+    let mut params: List[postgres.Param] = list.with_capacity(4)
+    list.push(mut params, Int8(id))
+    list.push(mut params, Int8(fence))
+    take params
+}
+
+fn work(take input: Input) -> Tally waits {
+    let Input(net: n, clock: c, worker, queue, start, hold, abandon) = take input
+    let mut conn = connect(n, c, worker)
+    let _ = change(mut conn, c, "SET application_name = 'worker-\(worker)'", list.new())
+    let mut wanted: List[postgres.Param] = list.new()
+    list.push(mut wanted, Int4(int.narrow(queue)))
+    list.push(mut wanted, Int4(int.narrow(worker)))
+    let mut held: List[Held] = list.new()
+    let mut tally = Tally(
+        commits: 0,
+        renewals: 0,
+        again: 0,
+        refused: 0,
+        lost: 0,
+        in_time: 0,
+        last_first: 0,
+        waits: list.new(),
+    )
+    let mut look = 0u64
+    let mut ask_again = 0u64
+    loop {
+        if host.mono_ns(c) >= look {
+            look = host.mono_ns(c) + 100 * MILLI
+            tally.refused += try_late(mut conn, c, mut held)
+        }
+        let Some(take job) = claim(mut conn, c, wanted) else {
+            let now = host.mono_ns(c)
+            if now >= ask_again && list.is_empty(held) {
+                ask_again = now + 50 * MILLI
+                if option.unwrap(ask(mut conn, c, FINISHED)) == "true" {
+                    break
+                }
+            }
+            sleep_until(c, now + MILLI)
+            continue
+        }
+        let claimed = host.mono_ns(c)
+        let id: u64 = int.narrow(job.id)
+        tally.commits += 1
+        if job.fence == 1 {
+            tally.last_first = order.max(tally.last_first, claimed)
+            if id > WARM {
+                list.push(mut tally.waits, claimed - due(start, id))
+            }
+            if abandon && id % 20 == 0 {
+                list.push(
+                    mut held,
+                    Held(id: job.id, fence: job.fence, from: claimed + 1500 * MILLI),
+                )
+                continue
+            }
+        } else {
+            tally.again += 1
+        }
+        if id % 4 == 0 {
+            if change(mut conn, c, RENEW, owned(job.id, job.fence)) != 1 {
+                tally.lost += 1
+                continue
+            }
+            tally.commits += 1
+            tally.renewals += 1
+        }
+        if hold > 0 {
+            sleep_until(c, host.mono_ns(c) + hold)
+        }
+        if !complete(mut conn, c, job) {
+            tally.lost += 1
+            continue
+        }
+        tally.commits += 1
+        let now = host.mono_ns(c)
+        if now >= due(start, WARM + 1) && now < due(start, JOBS + 1) {
+            tally.in_time += 1
+        }
+    }
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+    take tally
+}
+
+// Complete an abandoned job with its first fence, once it has a higher one.
+fn try_late(mut conn: postgres.Conn, c: Clock, mut held: List[Held]) -> u64 waits {
+    let mut waiting: List[Held] = list.new()
+    let mut refused = 0u64
+    let now = host.mono_ns(c)
+    while let Some(take h) = list.pop(mut held) {
+        if now < h.from
+            || option
+                .unwrap(ask(
+                mut conn,
+                c, "SELECT (fence > \(h.fence))::text FROM queue_jobs WHERE id = \(h.id)",
+            ))
+                != "true" {
+            list.push(mut waiting, take h)
+            continue
+        }
+        let mut wrong: Bytes = list.new()
+        list.append(mut wrong, b"late")
+        if complete(mut conn, c, Job(id: h.id, fence: h.fence, payload: take wrong, after: None)) {
+            fail("job \(h.id) was completed with an old fence")
+        }
+        refused += 1
+    }
+    held = take waiting
+    refused
+}
+
+fn prepare(n: Net, c: Clock, output: Stdout) waits {
+    let mut conn = connect(n, c, 0)
+    for name in ["fsync", "synchronous_commit", "full_page_writes"] {
+        if option.unwrap(ask(mut conn, c, "SHOW \(name)")) != "on" {
+            fail("\(name) must be on")
+        }
+    }
+    say(output, option.unwrap(ask(mut conn, c, "SELECT version()")))
+    say(
+        output, "fsync on, synchronous_commit on, full_page_writes on, wal_sync_method \(option.unwrap(ask(mut conn, c, "SHOW wal_sync_method")))",
+    )
+    for sql in [
+        "DROP TABLE IF EXISTS queue_jobs, queue_results, queue_start",
+        "CREATE TABLE queue_jobs (id int8 PRIMARY KEY, queue int4 NOT NULL, state int2 NOT NULL DEFAULT 0, worker int4, fence int8 NOT NULL DEFAULT 0, lease_until timestamptz, payload text NOT NULL)",
+        "CREATE INDEX queue_new ON queue_jobs (queue, id) WHERE state = 0",
+        "CREATE INDEX queue_leased ON queue_jobs (queue, lease_until) WHERE state = 1",
+        "CREATE TABLE queue_results (id int8 PRIMARY KEY, result text NOT NULL, after_us int8)",
+        "CHECKPOINT", "CREATE TABLE queue_start AS SELECT pg_current_wal_insert_lsn() AS lsn, \(WRITTEN) AS written, \(SYNCS) AS syncs",
+    ] {
+        let _ = change(mut conn, c, sql, list.new())
+    }
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+}
+
+const WRITTEN: String =
+    "(SELECT sum(coalesce(write_bytes, 0) + coalesce(extend_bytes, 0)) FROM pg_stat_io)"
+
+const SYNCS: String = "(SELECT sum(fsyncs) FROM pg_stat_io WHERE object = 'wal')"
+
+fn spawn_producer(n: Net, c: Clock, tasks: Tasks, start: u64, queues: u64) -> Task[Produced] {
+    result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 16777216,
+        Input(net: n, clock: c, worker: 0, queue: queues, start, hold: 0, abandon: false),
+        produce,
+    ))
+}
+
+fn run(n: Net, c: Clock, tasks: Tasks, output: Stdout, queues: u64) waits {
+    let start = host.mono_ns(c) + SECOND
+    let mut jobs: List[Task[Tally]] = list.new()
+    for i in 0u64 .. WORKERS {
+        list.push(
+            mut jobs,
+            result
+                .unwrap(task.spawn_unit(
+                tasks,
+                bytes 16777216,
+                Input(
+                    net: n,
+                    clock: c,
+                    worker: i,
+                    queue: i % queues,
+                    start,
+                    hold: 0,
+                    abandon: true,
+                ),
+                work,
+            )),
+        )
+    }
+    let made = result.unwrap(task.join(spawn_producer(n, c, tasks, start, queues)))
+    let mut waits: List[u64] = list.new()
+    let mut commits = JOBS
+    let mut renewals = 0u64
+    let mut again = 0u64
+    let mut refused = 0u64
+    let mut lost = 0u64
+    let mut in_time = 0u64
+    let mut last_first = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        let t = result.unwrap(task.join(take job))
+        commits += t.commits
+        renewals += t.renewals
+        again += t.again
+        refused += t.refused
+        lost += t.lost
+        in_time += t.in_time
+        last_first = order.max(last_first, t.last_first)
+        for x in t.waits {
+            list.push(mut waits, x)
+        }
+    }
+    assert(refused == JOBS / 20 && list.len(waits) == JOBS - WARM)
+    say(
+        output, "\(WORKERS) workers, \(queues) queue(s), \(in_time * SECOND / ((JOBS - WARM) * PERIOD)) jobs/s of 500 offered",
+    )
+    say(
+        output, "producer late: mean \(made.late_sum / JOBS / 1000) us, max \(made.late_max / 1000) us",
+    )
+    if last_first > due(start, JOBS) + SECOND {
+        say(output, "overloaded: no wait percentiles")
+    } else {
+        std.list.sort(
+            mut waits,
+            fn(a: u64, b: u64) -> Order {
+                std.order.cmp(a, b)
+            },
+        )
+        say(
+            output, "wait us: p50 \(rank(waits, 50)) p95 \(rank(waits, 95)) p99 \(rank(waits, 99)) max \(rank(waits, 100))",
+        )
+    }
+    say(
+        output, "commits per job \(hundredths(commits * 100 / JOBS)), renewals \(renewals), claimed again \(again), late completes refused \(refused), leases lost while working \(lost)",
+    )
+    let mut conn = connect(n, c, 77)
+    say(output, totals(mut conn, c))
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+}
+
+fn totals(mut conn: postgres.Conn, c: Clock) -> String waits {
+    let _ = change(mut conn, c, "CHECKPOINT", list.new())
+    option
+        .unwrap(ask(
+        mut conn,
+        c, "SELECT format('bytes per job: %s WAL, %s written with the final checkpoint; WAL syncs per job %s', round((pg_current_wal_insert_lsn() - lsn) / 17500), round((\(WRITTEN) - written) / 17500), round((\(SYNCS) - syncs) / 17500, 2)) FROM queue_start",
+    ))
+}
+
+// Nearest rank, in microseconds.
+fn rank(sorted: List[u64], percent: u64) -> u64 {
+    sorted[(list.len(sorted) * percent + 99) / 100 - 1] / 1000
+}
+
+fn hundredths(x: u64) -> String {
+    let rest = x % 100
+    if rest < 10 {
+        "\(x / 100).0\(rest)"
+    } else {
+        "\(x / 100).\(rest)"
+    }
+}
+
+fn start_worker(run_: HostExec, program: String, worker: u64) -> Proc waits {
+    let mut arguments: List[Bytes] = list.new()
+    list.push(mut arguments, b"worker")
+    list.push(mut arguments, string.into_bytes("\(worker)"))
+    let Spawned(
+        take child,
+        _,
+        _,
+        _,
+    ) = result
+        .unwrap(exec.host_path(
+        run_,
+        program,
+        HostCommand(
+            args: take arguments,
+            inherit_env: false,
+            set: list.new(),
+            remove: list.new(),
+            cwd: string.new(),
+            stdin: Null,
+            stdout: Inherited,
+            stderr: Inherited,
+            foreground: false,
+        ),
+    ))
+    take child
+}
+
+fn kill(n: Net, c: Clock, tasks: Tasks, run_: HostExec, program: String, output: Stdout) waits {
+    let mut conn = connect(n, c, 99)
+    let mut children: List[Proc] = list.new()
+    for i in 0u64 .. WORKERS {
+        list.push(mut children, start_worker(run_, program, i))
+    }
+    let start = host.mono_ns(c) + SECOND
+    let producer = spawn_producer(n, c, tasks, start, 1)
+    let mut landed = 0u64
+    for k in 0u64 .. KILLS {
+        sleep_until(c, due(start, WARM) + k * 500 * MILLI)
+        let slot = k % WORKERS
+        let holds = "SELECT id::text FROM queue_jobs WHERE state = 1 AND worker = \(k) AND lease_until > now() LIMIT 1"
+        let give_up = host.mono_ns(c) + 400 * MILLI
+        while option.is_none(ask(mut conn, c, holds)) && host.mono_ns(c) < give_up {}
+        let mut victim = list.swap_remove(mut children, slot)
+        result.unwrap(exec.signal(mut victim, SigKill))
+        list.push(mut children, start_worker(run_, program, k + WORKERS))
+        let last = list.len(children) - 1
+        list.swap(mut children, slot, last)
+        match result.unwrap(exec.wait(mut victim, Never)) {
+            Signalled(9) => {},
+            _ => fail("worker \(k) ended before it was killed"),
+        }
+        // The server may still finish the statement it had received.
+        while option
+            .is_some(ask(
+            mut conn,
+            c, "SELECT 'x' FROM pg_stat_activity WHERE application_name = 'worker-\(k)'",
+        )) {}
+        if option
+            .is_some(ask(
+            mut conn,
+            c, "SELECT 'x' FROM queue_jobs WHERE state = 1 AND worker = \(k)",
+        )) {
+            landed += 1
+        }
+    }
+    let _ = result.unwrap(task.join(take producer))
+    while let Some(take child) = list.pop(mut children) {
+        let mut p = take child
+        match result.unwrap(exec.wait(mut p, Never)) {
+            Exited(0) => {},
+            _ => fail("a worker failed"),
+        }
+    }
+    say(output, "\(KILLS) workers killed, \(landed) of them holding a lease")
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+}
+
+fn check(n: Net, c: Clock, output: Stdout) waits {
+    let mut conn = connect(n, c, 0)
+    // PostgreSQL works out each result from the job's number alone.
+    let right =
+        "SELECT count(*)::text FROM queue_results r JOIN queue_jobs j USING (id) WHERE j.state = 2 AND r.id BETWEEN 1 AND 17500 AND r.result = encode(sha256(convert_to(repeat(encode(sha256(convert_to(r.id::text, 'UTF8')), 'hex'), 4), 'UTF8')), 'hex')"
+    for (
+        sql,
+        expected,
+    ) in [
+        (right, "17500"),
+        ("SELECT count(*)::text FROM queue_results", "17500"),
+        ("SELECT count(*)::text FROM queue_jobs", "17500"),
+    ] {
+        let got = option.unwrap(ask(mut conn, c, sql))
+        if got != expected {
+            fail("\(sql): \(got)")
+        }
+    }
+    say(output, "after the restart: 17500 jobs done once with the right result, none left over")
+    say(
+        output, "claims after an expired lease: \(option.unwrap(ask(mut conn, c, "SELECT sum(fence - 1)::text FROM queue_jobs")))",
+    )
+    say(
+        output,
+        option
+            .unwrap(ask(
+            mut conn,
+            c,
+            "SELECT format('expiry to next claim us: %s jobs, median %s, p95 %s, max %s', count(*), percentile_disc(0.5) WITHIN GROUP (ORDER BY after_us), CASE WHEN count(*) >= 59 THEN percentile_disc(0.95) WITHIN GROUP (ORDER BY after_us)::text ELSE 'not given' END, max(after_us)) FROM queue_results WHERE after_us IS NOT NULL",
+        )),
+    )
+    result.unwrap(postgres.close(take conn, c, host.mono_ns(c) + SECOND))
+}
+
+fn say(output: Stdout, line: String) waits {
+    result.unwrap(stdout.write(output, "\(line)\n"))
+}
+
+pub fn main(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    run_: HostExec,
+    args_: Args,
+    output: Stdout,
+) -> Result[(), Exit] waits {
+    let word = match args.get(args_, 1) {
+        Some(x) => string.from(x),
+        None => string.new(),
+    }
+    match option.unwrap(args.get(args_, 0)) {
+        "prepare" => prepare(n, c, output),
+        "run" if word == "shared" => run(n, c, tasks, output, 1),
+        "run" if word == "split" => run(n, c, tasks, output, WORKERS),
+        "kill" => kill(n, c, tasks, run_, word, output),
+        "worker" => {
+            let _ = work(Input(
+                net: n,
+                clock: c,
+                worker: result.unwrap(std.int.parse_uint(word, 10)),
+                queue: 0,
+                start: 0,
+                hold: 5 * MILLI,
+                abandon: false,
+            ))
+        },
+        "check" => check(n, c, output),
+        _ => return Error(Exit(status: 64)),
+    }
+    Ok(())
+}

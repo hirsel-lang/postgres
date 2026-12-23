@@ -25,6 +25,7 @@ jobs:
       paths: |-
         .
         tests/live
+        tests/queue
         tests/select
       tests: |-
         . --grant Tasks --grant Env
@@ -57,7 +58,10 @@ jobs:
         local/postgres_live@1/laws/terminated_statement_is_fatal
         local/postgres_live@1/laws/starttls_and_wrong_password
         local/postgres_live@1/laws/asynchronous_messages_between_rows
-      floors: '{". --grant Tasks --grant Env":13,"tests/live --grant Net --grant Clock --grant Tasks":14}'
+        local/postgres_live@1/laws/skip_locked_in_two_sessions
+        local/postgres_live@1/laws/a_waiting_session_gets_the_released_job
+        local/postgres_live@1/laws/an_unfinished_claim_is_undone
+      floors: '{". --grant Tasks --grant Env":13,"tests/live --grant Net --grant Clock --grant Tasks":17}'
       setup: |
         # PostgreSQL 17.12 for tests/live, reachable only from this host.
         docker network create --internal --subnet 10.231.77.0/29 postgres-live

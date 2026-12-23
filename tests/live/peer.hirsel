@@ -203,13 +203,20 @@ type Canceller: send {
     net: Net,
     clock: Clock,
     pid: String,
+    event: String,
     token: postgres.CancelToken
 }
 
 fn cancel(take input: Canceller) waits {
-    let Canceller(net: n, clock: c, pid: take pid, token: take token) = take input
+    let Canceller(
+        net: n,
+        clock: c,
+        pid: take pid,
+        event: take event,
+        token: take token,
+    ) = take input
     let mut conn = open(n, c)
-    await_backend(mut conn, c, pid, "PgSleep")
+    await_backend(mut conn, c, pid, event)
     result.unwrap(postgres.cancel(n, take token, c, soon(c)))
 }
 
@@ -243,4 +250,30 @@ fn unsent(mut conn: postgres.Conn, c: Clock, sql: String, take value: postgres.P
         Error(InvalidRequest) => true,
         _ => false,
     }
+}
+
+// Jobs 1 and 2, both new.
+fn jobs(mut conn: postgres.Conn, c: Clock, table: String) waits {
+    let _ = run(mut conn, c, "DROP TABLE IF EXISTS \(table)")
+    let _ = run(mut conn, c, "CREATE TABLE \(table) (id int4 PRIMARY KEY, status text NOT NULL)")
+    let _ = run(mut conn, c, "INSERT INTO \(table) VALUES (1, 'new'), (2, 'new')")
+}
+
+fn claim(table: String, strength: String) -> String {
+    "SELECT id::text FROM \(table) ORDER BY id FOR \(strength) SKIP LOCKED LIMIT 1"
+}
+
+type Waiter: send {
+    net: Net,
+    clock: Clock
+}
+
+// The first job's status once its lock is free.
+fn wait_for_job(take input: Waiter) -> String waits {
+    let Waiter(net: n, clock: c) = take input
+    let mut conn = open(n, c)
+    let _ = run(mut conn, c, "SET application_name = 'waiter'")
+    let status = ask(mut conn, c, "SELECT status FROM awaited WHERE id = 1 FOR UPDATE")
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+    status
 }
