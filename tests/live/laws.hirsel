@@ -91,15 +91,120 @@ fn every_type_agrees_with_sql_literals(n: Net, c: Clock) waits {
         text,
     ) in [
         ("numeric", 1700u32, "-12345678901234567890.000000001"),
-        ("uuid", 2950u32, "12345678-1234-5678-abcd-1234567890ab"),
         ("date", 1082u32, "2026-12-22"),
-        ("timestamptz", 1184u32, "2026-12-22 13:14:15.123456+00"),
-        ("jsonb", 3802u32, "{\"a\": [1, null]}"),
         ("int4[]", 1007u32, "{1,NULL,3}"),
         ("float4", 700u32, "1.5"),
     ] {
         typed(mut conn, c, name, oid, "to_jsonb", "'\(text)'", UntypedText(string.from(text)))
     }
+    result.unwrap(postgres.close(take conn, c, soon(c)))
+}
+
+/// The server parses each literal and prints each parameter. The session's time
+/// zone must not matter.
+@test
+fn uuid_timestamptz_and_jsonb_agree_with_the_server(n: Net, c: Clock) waits {
+    let mut conn = open(n, c)
+    let _ = run(mut conn, c, "SET TimeZone = 'Asia/Kathmandu'")
+    for (
+        text,
+        high,
+        low,
+    ) in [
+        ("00112233-4455-6677-8899-aabbccddeeff", 0x0011223344556677u64, 0x8899aabbccddeeffu64),
+        ("ffffffff-ffff-ffff-ffff-ffffffffffff", 0xffffffffffffffffu64, 0xffffffffffffffffu64),
+        ("00000000-0000-0000-0000-000000000001", 0u64, 1u64),
+    ] {
+        let id = postgres.Uuid(high, low)
+        assert(postgres.parse_uuid(text) == Some(id))
+        let mut printed = string.new()
+        postgres.push_uuid(mut printed, id)
+        assert(printed == text && shown(mut conn, c, "$1::text", Uuid(id)) == text)
+        typed(mut conn, c, "uuid", 2950, "uuid_send", "'\(text)'", Uuid(id))
+    }
+    assert(
+        postgres.parse_uuid("00112233-4455-6677-8899-AABBCCDDEEFF")
+            == postgres.parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
+    )
+    for text in [
+        "",
+        "00112233445566778899aabbccddeeff",
+        "00112233-4455-6677-8899-aabbccddeefg",
+        "00112233-4455-6677-8899-aabbccddeeff0",
+        "0011223-34455-6677-8899-aabbccddeeff",
+    ] {
+        assert(option.is_none(postgres.parse_uuid(text)))
+    }
+    typed(mut conn, c, "uuid", 2950, "uuid_send", "NULL", Null)
+
+    let utc = "to_char($1 AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+    for text in [
+        "2000-01-01T00:00:00.000000Z",
+        "1999-12-31T23:59:59.999999Z",
+        "1970-01-01T00:00:00.000000Z",
+        "1969-12-31T23:59:59.000001Z",
+        "2026-12-23T12:34:56.789012Z",
+        "0001-01-01T00:00:00.000000Z",
+        "9999-12-31T23:59:59.999999Z",
+    ] {
+        let (at, _) = result.unwrap(std.time.parse_rfc3339(text))
+        typed(
+            mut conn,
+            c,
+            "timestamptz",
+            1184,
+            "timestamptz_send", "'\(text)'",
+            Timestamptz(Time(at)),
+        )
+        assert(shown(mut conn, c, utc, Timestamptz(Time(at))) == text)
+    }
+    // Year 0 is 1 BC. The ends of the range are those of PostgreSQL's timestamp.h.
+    let (first_day, _) = result.unwrap(std.time.parse_rfc3339("0000-01-01T00:00:00Z"))
+    for (
+        literal,
+        at,
+    ) in [
+        ("0001-01-01 00:00+00 BC", postgres.Time(first_day)),
+        ("0002-12-31 23:59:59.999999+00 BC", postgres.Distant(-63113904000000001)),
+        ("10000-01-01 00:00+00", postgres.Distant(252455616000000000)),
+        ("4714-11-24 00:00+00 BC", postgres.Distant(-211813488000000000)),
+        ("294276-12-31 23:59:59.999999+00", postgres.Distant(9223371331199999999)),
+        ("infinity", postgres.Infinity),
+        ("-infinity", postgres.NegativeInfinity),
+    ] {
+        typed(mut conn, c, "timestamptz", 1184, "timestamptz_send", "'\(literal)'", Timestamptz(at))
+    }
+    typed(mut conn, c, "timestamptz", 1184, "timestamptz_send", "NULL", Null)
+    let fine = option.unwrap(std.time.from_unix(0, 1001))
+    for at in [
+        postgres.Time(fine),
+        postgres.Distant(9223372036854775807),
+        postgres.Distant(-9223372036854775808),
+    ] {
+        assert(unsent(mut conn, c, "SELECT $1", Timestamptz(at)))
+    }
+
+    for text in ["{\"a\": [1, null]}", "null", "\"\"", "[]", "\"イロハ \u{10ffff}\"", "1.50"] {
+        typed(mut conn, c, "jsonb", 3802, "jsonb_send", "'\(text)'", Jsonb(string.from(text)))
+        assert(shown(mut conn, c, "$1::text", Jsonb(string.from(text))) == text)
+    }
+    typed(mut conn, c, "jsonb", 3802, "jsonb_send", "NULL", Null)
+    // The server stores the last of two equal keys, and data() returns what it stored.
+    assert(
+        shown(mut conn, c, "$1", Jsonb(string.from("{\"b\":1,\"a\":2,\"a\":3}")))
+            == "{\"a\": 3, \"b\": 1}",
+    )
+    assert(shown(mut conn, c, "$1 ->> 'k'", Jsonb(string.from("{\"k\":\"v\"}"))) == "v")
+    for (text, state) in [("{", "22P02"), ("", "22P02"), ("\"\\u0000\"", "22P05")] {
+        let mut params: List[postgres.Param] = list.new()
+        list.push(mut params, Jsonb(string.from(text)))
+        match postgres.execute(mut conn, "SELECT $1", params, c, soon(c)) {
+            Error(Sql(e)) => assert(e.sqlstate == state),
+            _ => fail("the server must refuse the JSON \(text)"),
+        }
+    }
+    assert(unsent(mut conn, c, "SELECT $1", Jsonb(string.from("\"\0\""))))
+    assert(is_idle(conn))
     result.unwrap(postgres.close(take conn, c, soon(c)))
 }
 

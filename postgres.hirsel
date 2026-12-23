@@ -26,6 +26,9 @@ const CONTROL_LIMIT: u64 = 65536
 
 const AUTH_LIMIT: u64 = 8192
 
+// The byte before the text in the binary form of jsonb.
+const JSONB_VERSION: u8 = 1
+
 pub type Config {
     host: String,
     port: u16,
@@ -87,6 +90,11 @@ pub type Param =
     | Text(String)
     | UntypedText(String)
     | Bytea(Bytes)
+    | Uuid(Uuid)
+    /// An instant finer than a microsecond is refused, not rounded.
+    | Timestamptz(Instant)
+    /// JSON text. The server checks it.
+    | Jsonb(String)
 
 pub type Value =
     Null
@@ -97,6 +105,10 @@ pub type Value =
     | Float8(f64)
     | Text
     | Bytea
+    | Uuid(Uuid)
+    | Timestamptz(Instant)
+    /// `data` returns the server's JSON text.
+    | Jsonb
     | OtherText
 
 pub type Field {
@@ -858,6 +870,9 @@ fn parameter_oid(p: Param) -> u32 {
         Text(_) => 25,
         UntypedText(_) => 0,
         Bytea(_) => 17,
+        Uuid(_) => 2950,
+        Timestamptz(_) => 1184,
+        Jsonb(_) => 3802,
     }
 }
 
@@ -870,6 +885,9 @@ fn column_format(oid: u32) -> u16 {
         23 => 1,
         25 => 1,
         701 => 1,
+        1184 => 1,
+        2950 => 1,
+        3802 => 1,
         _ => 0,
     }
 }
@@ -885,6 +903,9 @@ fn parameter_size(p: Param) -> u64 {
         Text(s) => string.byte_len(s),
         UntypedText(s) => string.byte_len(s),
         Bytea(b) => list.len(b),
+        Uuid(_) => 16,
+        Timestamptz(_) => 8,
+        Jsonb(s) => 1 + string.byte_len(s),
     }
 }
 
@@ -920,6 +941,18 @@ fn put_parameter(mut b: Bytes, p: Param) {
         Text(s) => list.append(mut b, string.as_bytes(s)),
         UntypedText(s) => list.append(mut b, string.as_bytes(s)),
         Bytea(v) => list.append(mut b, v),
+        Uuid(id) => {
+            list.put_word_be(mut b, id.high)
+            list.put_word_be(mut b, id.low)
+        },
+        Timestamptz(at) => {
+            let bits: u64 = int.truncate(option.unwrap(instant_micros(at)))
+            list.put_word_be(mut b, bits)
+        },
+        Jsonb(s) => {
+            list.push(mut b, JSONB_VERSION)
+            list.append(mut b, string.as_bytes(s))
+        },
     }
 }
 
@@ -980,12 +1013,14 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
             return Error(RequestTooLarge)
         }
         size += 4 + n
-        let has_nul = match p {
-            Text(value) => has(string.as_bytes(value), 0),
-            UntypedText(value) => has(string.as_bytes(value), 0),
-            _ => false,
+        let valid = match p {
+            Text(value) => !has(string.as_bytes(value), 0),
+            UntypedText(value) => !has(string.as_bytes(value), 0),
+            Jsonb(value) => !has(string.as_bytes(value), 0),
+            Timestamptz(at) => option.is_some(instant_micros(at)),
+            _ => true,
         }
-        if has_nul {
+        if !valid {
             return Error(InvalidRequest)
         }
     }
@@ -1320,6 +1355,24 @@ fn decode_value(oid: u32, b: Bytes) -> Result[Value, Error] {
             Ok(Float8(float.from_bits64(bits)))
         },
         17 => Ok(Bytea),
+        2950 => {
+            let high: u64 = take_be(mut r)?
+            let low: u64 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Uuid(Uuid(high, low)))
+        },
+        1184 => {
+            let micros: i64 = take_be(mut r)?
+            consumed(b, r)?
+            Ok(Timestamptz(instant(micros)))
+        },
+        3802 => {
+            let version: u8 = take_be(mut r)?
+            if version != JSONB_VERSION || !string.is_utf8(list.slice(b, 1, list.len(b))) {
+                return Error(fields())
+            }
+            Ok(Jsonb)
+        },
         _ => {
             if !string.is_utf8(b) || has(b, 0) {
                 return Error(fields())
@@ -1378,6 +1431,7 @@ pub fn data(r: Row, index: u64) -> Option[View[Bytes]] in r {
         Bytea => Some(list.slice(r.body, cell.low, cell.high)),
         Text => Some(list.slice(r.body, cell.low, cell.high)),
         OtherText => Some(list.slice(r.body, cell.low, cell.high)),
+        Jsonb => Some(list.slice(r.body, cell.low + 1, cell.high)),
         _ => None,
     }
 }

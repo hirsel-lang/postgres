@@ -18,6 +18,13 @@ The `setup` step in [laws.yml](.github/workflows/laws.yml) starts it.
 [tests/select](tests/select/main.hirsel) is pgbench's select-only script through
 this client. It checks every answer.
 
+`bool`, `int2`, `int4`, `int8`, `float8`, `text`, `bytea`, `uuid`,
+`timestamptz` and `jsonb` have typed parameters and values. A `timestamptz` in
+the years 0 to 9999 is a `std.time.Timestamp`; the infinities and instants
+further away have their own cases. A parameter finer than a microsecond is
+refused. A `jsonb` value is the server's JSON text. Other types travel as
+PostgreSQL's text: pass `UntypedText` and read `OtherText`.
+
 A connection keeps up to 64 statements prepared. The first use of a statement
 takes two round trips and later uses take one. A statement with an
 `UntypedText` parameter always takes two, because the server chooses the

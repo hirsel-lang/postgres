@@ -1,0 +1,99 @@
+/// A UUID. `high` holds its first eight bytes in network order.
+pub type Uuid: key + send {
+    high: u64,
+    low: u64
+}
+
+/// A `timestamptz`. PostgreSQL counts microseconds and reaches from 4714 BC
+/// to 294276 AD, further than `std.time.Timestamp`.
+pub type Instant: key =
+    Time(std.time.Timestamp)
+    /// Microseconds since 2000-01-01 00:00 UTC, outside the years 0 to 9999.
+    | Distant(i64)
+    | Infinity
+    | NegativeInfinity
+
+const LATEST: i64 = 9223372036854775807
+
+const EARLIEST: i64 = -9223372036854775808
+
+// 2000-01-01 00:00 UTC in Unix seconds.
+const POSTGRES_EPOCH: i64 = 946684800
+
+const MILLION: i64 = 1000000
+
+/// Read the 36-character form, in either letter case.
+pub fn parse_uuid(s: String) -> Option[Uuid] {
+    let raw = string.as_bytes(s)
+    if list.len(raw) != 36 {
+        return None
+    }
+    let mut high = 0u64
+    let mut low = 0u64
+    for i in 0u64 .. 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if raw[i] != b'-' {
+                return None
+            }
+        } else {
+            let digit = std.hex.digit(raw[i])
+            if digit > 15 {
+                return None
+            }
+            if i < 18 {
+                high = high << 4 | int.widen(digit)
+            } else {
+                low = low << 4 | int.widen(digit)
+            }
+        }
+    }
+    Some(Uuid(high, low))
+}
+
+/// Append the 36-character form in lower case.
+pub fn push_uuid(mut out: String, id: Uuid) {
+    string.push_uint(mut out, id.high >> 32, 16, 8, '0')
+    string.push_char(mut out, '-')
+    string.push_uint(mut out, id.high >> 16 & 65535, 16, 4, '0')
+    string.push_char(mut out, '-')
+    string.push_uint(mut out, id.high & 65535, 16, 4, '0')
+    string.push_char(mut out, '-')
+    string.push_uint(mut out, id.low >> 48, 16, 4, '0')
+    string.push_char(mut out, '-')
+    string.push_uint(mut out, id.low & 281474976710655, 16, 12, '0')
+}
+
+fn instant(micros: i64) -> Instant {
+    if micros == LATEST {
+        return Infinity
+    }
+    if micros == EARLIEST {
+        return NegativeInfinity
+    }
+    let secs = int.div_floor(micros, MILLION)
+    let nanos: u32 = int.narrow((micros - secs * MILLION) * 1000)
+    match std.time.from_unix(secs + POSTGRES_EPOCH, nanos) {
+        Some(t) => Time(t),
+        None => Distant(micros),
+    }
+}
+
+// None where PostgreSQL would store another instant.
+fn instant_micros(at: Instant) -> Option[i64] {
+    match at {
+        Infinity => Some(LATEST),
+        NegativeInfinity => Some(EARLIEST),
+        Distant(micros) => if micros == LATEST || micros == EARLIEST {
+            None
+        } else {
+            Some(micros)
+        },
+        Time(t) => {
+            let nanos: i64 = int.widen(std.time.subsec_nanos(t))
+            if nanos % 1000 != 0 {
+                return None
+            }
+            Some((std.time.unix_secs(t) - POSTGRES_EPOCH) * MILLION + nanos / 1000)
+        },
+    }
+}

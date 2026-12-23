@@ -12,6 +12,7 @@ type Script: key + send =
     | BulkRows
     | LostBeforeExecute
     | LostAfterExecute
+    | DamagedValue(u32)
 
 type Link: send {
     port: Served[NetOp],
@@ -131,6 +132,20 @@ fn authenticate(mut reader: ReadHalf, mut writer: WriteHalf) waits {
     send_frame(mut writer, b'R', b"\x00\x00\x00\x00")
     send_frame(mut writer, b'S', b"client_encoding\0UTF8\0")
     send_frame(mut writer, b'K', b"\x12\x34\x56\x78\x9a\xbc\xde\xf0")
+}
+
+// Type and value: uuid is 16 bytes, timestamptz 8, and jsonb the byte 1 and
+// UTF-8 text.
+fn damaged(index: u32) -> (u32, Bytes) {
+    match index {
+        0 => (2950, b"123456789abcdef"),
+        1 => (2950, b"123456789abcdefgh"),
+        2 => (1184, b"\0\0\0\0\0\0\0"),
+        3 => (1184, b"\0\0\0\0\0\0\0\0\0"),
+        4 => (3802, b""),
+        5 => (3802, b"\x02{}"),
+        _ => (3802, b"\x01\"\xff\""),
+    }
 }
 
 fn peer(take input: Peer) waits {
@@ -269,7 +284,7 @@ fn peer(take input: Peer) waits {
                 b'T',
                 b"\0\x01uuid\0\0\0\0\0\0\0\0\0\x0b\x86\0\x10\xff\xff\xff\xff\0\0",
             )
-            expect_frame(mut reader, b'B', b"\0\0\0\x01\0\0\0\x01\0\0\0\x03bad\0\x01\0\0")
+            expect_frame(mut reader, b'B', b"\0\0\0\x01\0\0\0\x01\0\0\0\x03bad\0\x01\0\x01")
             expect_frame(mut reader, b'E', b"\0\0\0\0\0")
             expect_frame(mut reader, b'S', b"")
             send_frame(mut writer, b'E', b"VERROR\0C22P02\0Minvalid input syntax for type uuid\0\0")
@@ -353,6 +368,31 @@ fn peer(take input: Peer) waits {
             drop(take writer)
             expect_eof(mut reader)
             return
+        },
+        DamagedValue(index) => {
+            let (oid, value) = damaged(index)
+            authenticate(mut reader, mut writer)
+            send_frame(mut writer, b'Z', b"I")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0SELECT v\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
+            expect_frame(mut reader, b'H', b"")
+            send_frame(mut writer, b'1', b"")
+            send_frame(mut writer, b't', b"\0\0")
+            let mut column: Bytes = list.new()
+            list.append(mut column, b"\0\x01v\0\0\0\0\0\0\0")
+            list.put_word_be(mut column, oid)
+            list.append(mut column, b"\xff\xff\xff\xff\xff\xff\0\0")
+            send_frame(mut writer, b'T', column)
+            expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\x01\0\x01")
+            expect_frame(mut reader, b'E', b"\0\0\0\0\0")
+            expect_frame(mut reader, b'S', b"")
+            send_frame(mut writer, b'2', b"")
+            let mut data: Bytes = list.new()
+            list.append(mut data, b"\0\x01")
+            let size: u32 = int.narrow(list.len(value))
+            list.put_word_be(mut data, size)
+            list.append(mut data, value)
+            send_frame(mut writer, b'D', data)
         },
         CommaHost => return,
     }
@@ -570,6 +610,16 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
                 fail("a lost connection must be retired")
             }
         },
+        DamagedValue(index) => {
+            let mut conn = result.unwrap(take opened)
+            match postgres.execute(mut conn, "SELECT v", list.new(), clock, DEADLINE + 10) {
+                Error(Protocol(Fields)) => {},
+                _ => fail("damaged value \(index) must be refused"),
+            }
+            if let Some(_) = postgres.transaction(conn) {
+                fail("a connection that sent a damaged value must be retired")
+            }
+        },
         SelectAnswer => {
             let mut conn = result.unwrap(take opened)
             if own_deadline {
@@ -691,5 +741,13 @@ fn error_response_field_precedence(tasks: Tasks, e: Env) -> Result[(), ()] waits
 fn connection_lost_around_execute(tasks: Tasks, e: Env) -> Result[(), ()] waits {
     simulate(tasks, test_seed(e), LostAfterExecute, false)
     simulate(tasks, test_seed(e), LostBeforeExecute, false)
+    Ok(())
+}
+
+@test
+fn damaged_typed_values(tasks: Tasks, e: Env) -> Result[(), ()] waits {
+    for index in 0u32 .. 7 {
+        simulate(tasks, test_seed(e), DamagedValue(index), false)
+    }
     Ok(())
 }

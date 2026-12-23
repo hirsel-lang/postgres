@@ -92,6 +92,9 @@ fn same(p: postgres.Param, f: postgres.Field, data: Option[View[Bytes]]) -> bool
         (Text(a), Text) => same_bytes(string.as_bytes(a), option.unwrap(data)),
         (UntypedText(a), OtherText) => same_bytes(string.as_bytes(a), option.unwrap(data)),
         (Bytea(a), Bytea) => same_bytes(a, option.unwrap(data)),
+        (Uuid(a), Uuid(b)) => a == b,
+        (Timestamptz(a), Timestamptz(b)) => a == b,
+        (Jsonb(a), Jsonb) => same_bytes(string.as_bytes(a), option.unwrap(data)),
         _ => false,
     }
 }
@@ -218,4 +221,26 @@ fn blob(size: u64) -> Bytes {
         list.push(mut b, int.truncate(x >> 16))
     }
     take b
+}
+
+// The server's text for an expression over one parameter.
+fn shown(
+    mut conn: postgres.Conn,
+    c: Clock,
+    expression: String,
+    take value: postgres.Param,
+) -> String waits {
+    let mut params: List[postgres.Param] = list.new()
+    list.push(mut params, take value)
+    answer(mut conn, c, "SELECT \(expression)", params)
+}
+
+// True when the client refuses the parameter before sending anything.
+fn unsent(mut conn: postgres.Conn, c: Clock, sql: String, take value: postgres.Param) -> bool {
+    let mut params: List[postgres.Param] = list.new()
+    list.push(mut params, take value)
+    match postgres.query(mut conn, sql, params, c, soon(c)) {
+        Error(InvalidRequest) => true,
+        _ => false,
+    }
 }

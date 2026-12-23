@@ -42,7 +42,9 @@ jobs:
         hirsel.ai/postgres@1/sim_tests/bulk_rows_one_execute
         hirsel.ai/postgres@1/sim_tests/error_response_field_precedence
         hirsel.ai/postgres@1/sim_tests/connection_lost_around_execute
+        hirsel.ai/postgres@1/sim_tests/damaged_typed_values
         local/postgres_live@1/laws/every_type_agrees_with_sql_literals
+        local/postgres_live@1/laws/uuid_timestamptz_and_jsonb_agree_with_the_server
         local/postgres_live@1/laws/known_dataset_streams_in_order
         local/postgres_live@1/laws/large_values_and_limits
         local/postgres_live@1/laws/transaction_boundaries
@@ -55,7 +57,7 @@ jobs:
         local/postgres_live@1/laws/terminated_statement_is_fatal
         local/postgres_live@1/laws/starttls_and_wrong_password
         local/postgres_live@1/laws/asynchronous_messages_between_rows
-      floors: '{". --grant Tasks --grant Env":12,"tests/live --grant Net --grant Clock --grant Tasks":13}'
+      floors: '{". --grant Tasks --grant Env":13,"tests/live --grant Net --grant Clock --grant Tasks":14}'
       setup: |
         # PostgreSQL 17.12 for tests/live, reachable only from this host.
         docker network create --internal --subnet 10.231.77.0/29 postgres-live
