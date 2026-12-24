@@ -1,6 +1,6 @@
 pkg_v1.Workspace(members: ["tests/live", "tests/queue", "tests/select", "tests/stage"], root_package: Some(Package(
     name: "hirsel.ai/postgres",
-    version: "1.0.2",
+    version: "1.0.3",
     min_hirsel: "0.5.0",
     description: Some("PostgreSQL client with TLS and streaming query results."),
     topics: Some(["postgres", "postgresql", "sql", "database", "client"]),
@@ -14,7 +14,7 @@ pkg_v1.Workspace(members: ["tests/live", "tests/queue", "tests/select", "tests/s
     dependencies: [("bitpack", Published(
     package: "hirsel.ai/bitpack",
     major: 1,
-    root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
+    root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
     locator: Archive("vendor/bitpack.hpkg"),
     authority: [],
 )), ("std", Toolchain(package: "std", major: 1, authority: []))],
