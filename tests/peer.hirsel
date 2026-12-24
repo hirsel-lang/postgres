@@ -203,7 +203,7 @@ pub fn main(
                 return Error(Exit(status: 3))
             }
         }
-    } else if !startup_law(take outcome, scenario) {
+    } else if !startup_law(outcome, scenario) {
         return Error(Exit(status: 4))
     }
     Ok(())
