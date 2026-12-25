@@ -99,8 +99,7 @@ fn diagnostic(b: Bytes) -> Result[SqlError, Error] {
 }
 
 fn is_fatal(e: SqlError) -> bool {
-    let severity = string.as_bytes(e.severity)
-    equal(severity, b"FATAL") || equal(severity, b"PANIC")
+    e.severity == "FATAL" || e.severity == "PANIC"
 }
 
 fn startup_error(b: Bytes) -> Result[(), Error] {

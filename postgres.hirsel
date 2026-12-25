@@ -219,31 +219,6 @@ fn scram_error(e: secret.ScramError) -> Error {
     }
 }
 
-fn has(b: Bytes, x: u8) -> bool {
-    match std.list.find_byte(b, 0, list.len(b), x) {
-        Some(_) => true,
-        None => false,
-    }
-}
-
-fn equal(a: Bytes, b: Bytes) -> bool {
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
-}
-
-fn bytes_copy(b: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(list.len(b))
-    list.append(mut out, b)
-    take out
-}
-
 fn start_frame(mut b: Bytes, tag: u8, size: u64) {
     list.push(mut b, tag)
     let length: u32 = int.narrow(size + 4)
@@ -340,7 +315,7 @@ fn frame(
         return Error(Protocol(Length))
     }
     let tag = header[0]
-    if !has(expected, tag) && !has(b"NSA", tag) {
+    if !std.list.contains(expected, tag) && !std.list.contains(b"NSA", tag) {
         return Error(Protocol(Tag(tag)))
     }
     let size: u64 = int.narrow(length - 4)
@@ -385,7 +360,7 @@ fn cstring_end(b: Bytes, mut r: bitpack.Cursor) -> Result[u64, Error] {
 }
 
 fn text(b: Bytes) -> Result[String, Error] {
-    match string.from_utf8(bytes_copy(b)) {
+    match string.from_utf8(clone(b)) {
         Ok(take s) => Ok(take s),
         Error(_) => Error(fields()),
     }
@@ -410,14 +385,14 @@ fn parameter(mut p: Parameters, b: Bytes) -> Result[(), Error] {
     }
     let key = list.slice(b, 0, key_end)
     let value = list.slice(b, start, value_end)
-    if equal(key, b"client_encoding") {
-        if !equal(value, b"UTF8") {
+    if key == b"client_encoding" {
+        if value != b"UTF8" {
             return Error(Encoding)
         }
         p.client_encoding = Some(text(value)?)
-    } else if equal(key, b"server_version") {
+    } else if key == b"server_version" {
         p.server_version = Some(text(value)?)
-    } else if equal(key, b"standard_conforming_strings") {
+    } else if key == b"standard_conforming_strings" {
         p.standard_conforming_strings = Some(text(value)?)
     }
     Ok(())
@@ -515,9 +490,9 @@ fn authentication_offer(b: Bytes) -> Result[bool, Error] {
             break
         }
         let mechanism = list.slice(b, low, high)
-        if equal(mechanism, b"SCRAM-SHA-256") {
+        if mechanism == b"SCRAM-SHA-256" {
             base = true
-        } else if equal(mechanism, b"SCRAM-SHA-256-PLUS") {
+        } else if mechanism == b"SCRAM-SHA-256-PLUS" {
             plus = true
         }
     }
@@ -598,7 +573,7 @@ fn authenticate(
 
 fn valid_startup_value(s: String) -> bool {
     let raw = string.as_bytes(s)
-    list.len(raw) != 0 && list.len(raw) <= STARTUP_VALUE_LIMIT && !has(raw, 0)
+    list.len(raw) != 0 && list.len(raw) <= STARTUP_VALUE_LIMIT && !std.list.contains(raw, 0)
 }
 
 fn startup_packet(user: String, database: String) -> Bytes {
@@ -712,7 +687,7 @@ fn secure(
     let (take reader, take writer) = encrypted_halves(n, take socket, hostname, trust, until, mode)?
     let saved = match trust {
         System => SystemTrust,
-        Roots(pem) => PinnedRoots(bytes_copy(pem)),
+        Roots(pem) => PinnedRoots(clone(pem)),
     }
     let destination = CancelTarget(
         address,
@@ -1014,9 +989,9 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
         }
         size += 4 + n
         let valid = match p {
-            Text(value) => !has(string.as_bytes(value), 0),
-            UntypedText(value) => !has(string.as_bytes(value), 0),
-            Jsonb(value) => !has(string.as_bytes(value), 0),
+            Text(value) => !std.list.contains(string.as_bytes(value), 0),
+            UntypedText(value) => !std.list.contains(string.as_bytes(value), 0),
+            Jsonb(value) => !std.list.contains(string.as_bytes(value), 0),
             Timestamptz(at) => option.is_some(instant_micros(at)),
             _ => true,
         }
@@ -1252,7 +1227,7 @@ pub fn query(
     if string.byte_len(sql) > SQL_LIMIT || list.len(params) > FIELD_LIMIT {
         return Error(RequestTooLarge)
     }
-    if has(string.as_bytes(sql), 0) {
+    if std.list.contains(string.as_bytes(sql), 0) {
         return Error(InvalidRequest)
     }
     let kind = statement_kind(string.as_bytes(sql))
@@ -1374,7 +1349,7 @@ fn decode_value(oid: u32, b: Bytes) -> Result[Value, Error] {
             Ok(Jsonb)
         },
         _ => {
-            if !string.is_utf8(b) || has(b, 0) {
+            if !string.is_utf8(b) || std.list.contains(b, 0) {
                 return Error(fields())
             }
             Ok(
@@ -1456,19 +1431,19 @@ fn command_count(b: Bytes) -> Result[i64, Error] {
         None => end,
     }
     let command = list.slice(b, 0, split)
-    if equal(command, b"INSERT") {
+    if command == b"INSERT" {
         if split + 3 >= end || b[split + 1] != b'0' || b[split + 2] != b' ' {
             return Error(fields())
         }
         return count_at(b, split + 3, end)
     }
-    if equal(command, b"SELECT")
-        || equal(command, b"UPDATE")
-        || equal(command, b"DELETE")
-        || equal(command, b"MERGE")
-        || equal(command, b"FETCH")
-        || equal(command, b"MOVE")
-        || equal(command, b"COPY") {
+    if command == b"SELECT"
+        || command == b"UPDATE"
+        || command == b"DELETE"
+        || command == b"MERGE"
+        || command == b"FETCH"
+        || command == b"MOVE"
+        || command == b"COPY" {
         if split == end {
             return Error(fields())
         }

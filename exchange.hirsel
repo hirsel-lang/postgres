@@ -168,7 +168,7 @@ fn advance(mut rows: Rows, mut s: Session) -> Result[bool, Error] waits {
         b'E' => drain_error(mut rows, mut s, true)?,
         b'C' => {
             rows.affected = command_count(rows.row.body)?
-            rows.rolled_back = rows.kind != Rollback && equal(rows.row.body, b"ROLLBACK\0")
+            rows.rolled_back = rows.kind != Rollback && rows.row.body == b"ROLLBACK\0"
             // SELECT INTO made a table, which may hide one a kept statement reads.
             if !rows.statement.returns_rows && starts_with_word(rows.row.body, 0, b"select") {
                 forget_all(mut s)

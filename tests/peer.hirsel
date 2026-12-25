@@ -18,17 +18,16 @@ fn scripted_connection(
 }
 
 fn startup_law(outcome: Result[Conn, Error], scenario: String) -> bool {
-    let name = string.as_bytes(scenario)
     match outcome {
         Error(
             Protocol(Length),
-        ) => equal(name, b"short") || equal(name, b"negative") || equal(name, b"large"),
-        Error(Protocol(Tag(b'?'))) => equal(name, b"tag"),
-        Error(Protocol(UnverifiedServer)) => equal(name, b"signature"),
-        Error(Scram(Transcript)) => equal(name, b"nonce"),
-        Error(MissingAlpn) => equal(name, b"alpn"),
-        Error(TlsRequired) => equal(name, b"ssl-refused"),
-        Error(Network(Tls(Protocol(0)))) => equal(name, b"ssl-extra"),
+        ) => scenario == "short" || scenario == "negative" || scenario == "large",
+        Error(Protocol(Tag(b'?'))) => scenario == "tag",
+        Error(Protocol(UnverifiedServer)) => scenario == "signature",
+        Error(Scram(Transcript)) => scenario == "nonce",
+        Error(MissingAlpn) => scenario == "alpn",
+        Error(TlsRequired) => scenario == "ssl-refused",
+        Error(Network(Tls(Protocol(0)))) => scenario == "ssl-extra",
         _ => false,
     }
 }
@@ -38,8 +37,7 @@ fn malformed_row(mut conn: Conn, scenario: String, clock: Clock, deadline: u64) 
     if let Error(Protocol(Fields)) = next(mut cursor) {
         conn = finish(take cursor)
         if let None = transaction(conn) {
-            return equal(string.as_bytes(scenario), b"short-row")
-                || equal(string.as_bytes(scenario), b"trailing")
+            return scenario == "short-row" || scenario == "trailing"
         }
     }
     false
@@ -56,11 +54,11 @@ fn integer_row(rows: Rows, val: i32) -> bool {
 }
 
 fn sql_failure(e: SqlError) -> bool {
-    equal(string.as_bytes(e.sqlstate), b"22012")
-        && equal(string.as_bytes(e.severity), b"ERROR")
-        && equal(string.as_bytes(e.message), b"division by zero")
+    e.sqlstate == "22012"
+        && e.severity == "ERROR"
+        && e.message == "division by zero"
         && match e.detail {
-            Some(d) => equal(string.as_bytes(d), b"scripted detail"),
+            Some(d) => d == "scripted detail",
             None => false,
         }
 }
@@ -143,7 +141,7 @@ fn reuse_law(mut conn: Conn, clock: Clock, deadline: u64) -> bool waits {
     let Some(strings) = params.standard_conforming_strings else {
         return false
     }
-    equal(string.as_bytes(strings), b"off")
+    strings == "off"
 }
 
 fn cancel_law(n: Net, clock: Clock, mut conn: Conn) -> bool waits {
@@ -175,26 +173,25 @@ pub fn main(
     arguments: Args,
 ) -> Result[(), Exit] waits {
     let scenario = option.unwrap(args.get(arguments, 0))
-    let name = string.as_bytes(scenario)
-    let mode: TlsMode = if equal(name, b"ssl-refused") || equal(name, b"ssl-extra") {
+    let mode: TlsMode = if scenario == "ssl-refused" || scenario == "ssl-extra" {
         StartTls
     } else {
         Direct
     }
     let port: u16 = result.unwrap(int.parse(option.unwrap(args.get(arguments, 1))))
     let outcome = scripted_connection(n, clock, password, mode, port)
-    if equal(name, b"reuse")
-        || equal(name, b"short-row")
-        || equal(name, b"trailing")
-        || equal(name, b"cancel") {
+    if scenario == "reuse"
+        || scenario == "short-row"
+        || scenario == "trailing"
+        || scenario == "cancel" {
         let mut conn = result.unwrap(take outcome)
         let deadline = host.mono_ns(clock) + 5000000000u64
-        if equal(name, b"reuse") {
+        if scenario == "reuse" {
             if !reuse_law(mut conn, clock, deadline) {
                 return Error(Exit(status: 2))
             }
             result.unwrap(close(take conn, clock, deadline))
-        } else if equal(name, b"cancel") {
+        } else if scenario == "cancel" {
             if !cancel_law(n, clock, mut conn) {
                 return Error(Exit(status: 5))
             }
