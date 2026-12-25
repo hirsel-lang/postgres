@@ -93,13 +93,12 @@ pub fn main(n: Net, c: Clock, tasks: Tasks, args_: Args, output: Stdout) -> Resu
     for i in 1u64 .. connections {
         list.push(
             mut jobs,
-            result
-                .unwrap(task.spawn_unit(
+            task.spawn_unit(
                 tasks,
                 bytes 16777216,
                 Client(net: n, clock: c, seed: i + 1, accounts, until),
                 client,
-            )),
+            ),
         )
     }
     let first = client(Client(net: n, clock: c, seed: 1, accounts, until))

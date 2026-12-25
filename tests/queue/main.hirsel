@@ -349,13 +349,12 @@ const WRITTEN: String =
 const SYNCS: String = "(SELECT sum(fsyncs) FROM pg_stat_io WHERE object = 'wal')"
 
 fn spawn_producer(n: Net, c: Clock, tasks: Tasks, start: u64, queues: u64) -> Task[Produced] {
-    result
-        .unwrap(task.spawn_unit(
+    task.spawn_unit(
         tasks,
         bytes 16777216,
         Input(net: n, clock: c, worker: 0, queue: queues, start, hold: 0, abandon: false),
         produce,
-    ))
+    )
 }
 
 fn run(n: Net, c: Clock, tasks: Tasks, output: Stdout, queues: u64) waits {
@@ -364,8 +363,7 @@ fn run(n: Net, c: Clock, tasks: Tasks, output: Stdout, queues: u64) waits {
     for i in 0u64 .. WORKERS {
         list.push(
             mut jobs,
-            result
-                .unwrap(task.spawn_unit(
+            task.spawn_unit(
                 tasks,
                 bytes 16777216,
                 Input(
@@ -378,7 +376,7 @@ fn run(n: Net, c: Clock, tasks: Tasks, output: Stdout, queues: u64) waits {
                     abandon: true,
                 ),
                 work,
-            )),
+            ),
         )
     }
     let made = result.unwrap(task.join(spawn_producer(n, c, tasks, start, queues)))
