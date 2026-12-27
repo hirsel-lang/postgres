@@ -10,9 +10,16 @@
 // connection keeps at most 64 prepared statements of at most 8 KiB of SQL.
 // These buffers and the retained metadata are allocated on the run's memory
 // budget. Each admitted length is checked before reserving body storage.
+// During an exchange a connection also holds one READ-byte receive buffer.
 const BODY_LIMIT: u64 = 2097152
 
 const FIELD_LIMIT: u64 = 1024
+
+const HEADER: u64 = 5
+
+// PostgreSQL flushes its output 8 KiB at a time, each flush in its own TLS
+// record. The rest is for a header split between two records.
+const READ: u64 = 8192 + HEADER
 
 const SQL_LIMIT: u64 = 262144
 
@@ -149,8 +156,16 @@ type Statement {
     used: u64
 }
 
+// `buffer` holds received bytes, and those before `at` have been read. It
+// starts empty after the TLS handshake and lasts as long as the session.
+type Reader {
+    half: ReadHalf,
+    buffer: Bytes,
+    at: u64
+}
+
 type Session {
-    reader: ReadHalf,
+    reader: Reader,
     writer: WriteHalf,
     transaction: Transaction,
     statements: List[Statement],
@@ -268,34 +283,32 @@ fn send_both(mut w: WriteHalf, first: Bytes, rest: Bytes, until: Until) -> Resul
     Ok(())
 }
 
-fn fill(
+fn receive_some(
     mut r: ReadHalf,
     mut b: Bytes,
-    end: u64,
-    header: bool,
+    limit: u64,
     until: Until,
-) -> Result[(), Error] waits {
-    while list.len(b) < end {
-        let remaining = end - list.len(b)
-        match host.recv_bounded(mut r, mut b, remaining, until) {
-            Ok(0) => return Error(
-                if header && list.len(b) == 0 {
-                    EndOfStream
-                } else {
-                    Protocol(Truncated)
-                },
-            ),
-            Ok(_) => {},
-            Error(e) => return Error(
-                if let Tls(Truncated) = e {
-                    Protocol(Truncated)
-                } else {
-                    transport(e)
-                },
-            ),
-        }
+) -> Result[u64, Error] waits {
+    match host.recv_bounded(mut r, mut b, limit, until) {
+        Ok(n) => Ok(n),
+        Error(e) => Error(
+            if let Tls(Truncated) = e {
+                Protocol(Truncated)
+            } else {
+                transport(e)
+            },
+        ),
     }
-    Ok(())
+}
+
+// Receive once behind the unread bytes. False is the end of the stream.
+fn refill(mut r: Reader, until: Until) -> Result[bool, Error] waits {
+    let held = list.len(r.buffer) - r.at
+    list.copy_within(mut r.buffer, r.at, 0, held)
+    list.truncate(mut r.buffer, held)
+    r.at = 0
+    list.reserve(mut r.buffer, READ - held)
+    Ok(receive_some(mut r.half, mut r.buffer, READ - held, until)? != 0)
 }
 
 fn body_limit(tag: u8) -> u64 {
@@ -315,21 +328,25 @@ fn body_limit(tag: u8) -> u64 {
     }
 }
 
-fn frame(
-    mut r: ReadHalf,
-    mut body: Bytes,
-    expected: Bytes,
-    until: Until,
-) -> Result[u8, Error] waits {
-    let mut header: Bytes = list.with_capacity(5)
-    fill(mut r, mut header, 5, true, until)?
-    let wire: u32 = list.word_be(header, 1)
+fn frame(mut r: Reader, mut body: Bytes, expected: Bytes, until: Until) -> Result[u8, Error] waits {
+    while list.len(r.buffer) - r.at < HEADER {
+        if !refill(mut r, until)? {
+            return Error(
+                if list.is_empty(r.buffer) {
+                    EndOfStream
+                } else {
+                    Protocol(Truncated)
+                },
+            )
+        }
+    }
+    let wire: u32 = list.word_be(r.buffer, r.at + 1)
     let length: i32 = int.truncate(wire)
     let max_length: i32 = int.narrow(BODY_LIMIT + 4)
     if length < 4 || length > max_length {
         return Error(Protocol(Length))
     }
-    let tag = header[0]
+    let tag = r.buffer[r.at]
     if !std.list.contains(expected, tag) && !std.list.contains(b"NSA", tag) {
         return Error(Protocol(Tag(tag)))
     }
@@ -337,13 +354,30 @@ fn frame(
     if size > body_limit(tag) {
         return Error(Protocol(Length))
     }
+    r.at += HEADER
     if size > list.capacity(body) {
         body = list.with_capacity(size)
     } else {
         list.clear(mut body)
     }
-    fill(mut r, mut body, size, false, until)?
-    Ok(tag)
+    loop {
+        let mut missing = size - list.len(body)
+        let end = r.at + std.order.min(missing, list.len(r.buffer) - r.at)
+        list.append(mut body, list.slice(r.buffer, r.at, end))
+        missing -= end - r.at
+        r.at = end
+        if missing == 0 {
+            return Ok(tag)
+        }
+        let more = if missing < READ {
+            refill(mut r, until)?
+        } else {
+            receive_some(mut r.half, mut body, missing, until)? != 0
+        }
+        if !more {
+            return Error(Protocol(Truncated))
+        }
+    }
 }
 
 fn body_cursor(b: Bytes) -> Result[bitpack.Cursor, Error] in b {
@@ -455,6 +489,11 @@ fn ready(mut s: Session, b: Bytes) -> Result[(), Error] {
         _ => return Error(fields()),
     }
     s.transaction = status
+    // An idle connection holds no buffer unless the server has sent more.
+    if s.reader.at == list.len(s.reader.buffer) {
+        s.reader.buffer = list.new()
+        s.reader.at = 0
+    }
     if status == Idle {
         s.schema_changed = false
     }
@@ -649,7 +688,10 @@ fn request_tls(take socket: Socket, until: Until) -> Result[Socket, Error] waits
     let mut writer = take output
     send(mut writer, b"\x00\x00\x00\x08\x04\xd2\x16\x2f", until)?
     let mut reply: Bytes = list.with_capacity(1)
-    fill(mut reader, mut reply, 1, false, until)?
+    // Anything received past this byte would be plaintext, so ask for no more.
+    if receive_some(mut reader, mut reply, 1, until)? == 0 {
+        return Error(Protocol(Truncated))
+    }
     match reply[0] {
         b'S' => match net.join(take reader, take writer) {
             Ok(take joined) => Ok(take joined),
@@ -716,7 +758,7 @@ fn secure(
         mode,
     )
     Ok(Session(
-        reader: take reader,
+        reader: Reader(half: take reader, buffer: list.new(), at: 0),
         writer: take writer,
         transaction: Idle,
         statements: list.new(),

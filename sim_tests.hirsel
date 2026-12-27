@@ -10,6 +10,7 @@ type Script: key + send =
     | ParameterDiagnostics
     | FlightFusion
     | BulkRows
+    | WholeFlights
     | LostBeforeExecute
     | LostAfterExecute
     | DamagedValue(u32)
@@ -19,7 +20,9 @@ type Link: send {
     clock: Clock,
     plan: std.sim.world.Plan,
     tasks: Tasks,
-    network: Net
+    network: Net,
+    queue_bytes: u64,
+    fragment_bytes: u64
 }
 
 type Peer: send {
@@ -38,11 +41,19 @@ fn drive_clock(take input: std.sim.world.World) waits {
 }
 
 fn serve_link(take input: Link) waits {
-    let Link(port: take port, clock: clock, plan: take initial, tasks, network) = take input
+    let Link(
+        port: take port,
+        clock: clock,
+        plan: take initial,
+        tasks,
+        network,
+        queue_bytes,
+        fragment_bytes,
+    ) = take input
     let mut plan = take initial
-    // A five-byte frame header always spans fragments. The seed also varies
-    // where sends and reads split the body and how much reaches the pipe.
-    let config = std.sim.net.Config(queue_bytes: 64, fragment_bytes: 4, latency_ns: 0)
+    // The seed varies where sends and reads split the stream, and how much
+    // reaches the pipe.
+    let config = std.sim.net.Config(queue_bytes, fragment_bytes, latency_ns: 0)
     let mut link = std.sim.net.new(config)
     let mut addresses: List[Ip] = list.new()
     list.push(mut addresses, std.net.LOCALHOST_V4)
@@ -69,11 +80,39 @@ fn send_all(mut writer: WriteHalf, data: Bytes) waits {
 
 fn send_frame(mut writer: WriteHalf, tag: u8, body: Bytes) waits {
     let mut frame: Bytes = list.with_capacity(5 + list.len(body))
-    list.push(mut frame, tag)
-    let length: u32 = int.narrow(4 + list.len(body))
-    list.put_word_be(mut frame, length)
-    list.append(mut frame, body)
+    put_frame(mut frame, tag, body)
     send_all(mut writer, frame)
+}
+
+fn put_frame(mut flight: Bytes, tag: u8, body: Bytes) {
+    list.push(mut flight, tag)
+    let length: u32 = int.narrow(4 + list.len(body))
+    list.put_word_be(mut flight, length)
+    list.append(mut flight, body)
+}
+
+fn put_text_row(mut flight: Bytes, value: String) {
+    let mut body: Bytes = list.with_capacity(6 + string.byte_len(value))
+    list.append(mut body, b"\0\x01")
+    let size: u32 = int.narrow(string.byte_len(value))
+    list.put_word_be(mut body, size)
+    list.append(mut body, string.as_bytes(value))
+    put_frame(mut flight, b'D', body)
+}
+
+// The wide row is longer than any receive buffer the client could sensibly
+// keep, so its body arrives both through the buffer and past it.
+fn flight_rows() -> List[String] {
+    let mut wide = string.with_capacity(20000)
+    for i in 0u64 .. 4000 {
+        string.push(mut wide, "\(10000 + i)")
+    }
+    let mut rows: List[String] = list.new()
+    list.push(mut rows, string.from("first"))
+    list.push(mut rows, take wide)
+    list.push(mut rows, string.new())
+    list.push(mut rows, string.from("last"))
+    rows
 }
 
 fn expect_bytes(mut reader: ReadHalf, expected: Bytes) waits {
@@ -339,6 +378,58 @@ fn peer(take input: Peer) waits {
             send_frame(mut writer, b'C', b"SELECT 1000\0")
             send_frame(mut writer, b'Z', b"I")
             expect_frame(mut reader, b'X', b"")
+        },
+        WholeFlights => {
+            authenticate(mut reader, mut writer)
+            send_frame(mut writer, b'Z', b"I")
+            expect_frame(mut reader, b'P', b"hirsel_aaaaaaab\0SELECT v FROM t\0\0\0")
+            expect_frame(mut reader, b'D', b"Shirsel_aaaaaaab\0")
+            expect_frame(mut reader, b'H', b"")
+            let mut described: Bytes = list.new()
+            put_frame(mut described, b'1', b"")
+            put_frame(mut described, b't', b"\0\0")
+            put_frame(
+                mut described,
+                b'T',
+                b"\0\x01v\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0",
+            )
+            send_all(mut writer, described)
+            for exchange in 0u32 .. 3 {
+                expect_frame(mut reader, b'B', b"\0hirsel_aaaaaaab\0\0\0\0\0\0\x01\0\x01")
+                expect_frame(mut reader, b'E', b"\0\0\0\0\0")
+                expect_frame(mut reader, b'S', b"")
+                let mut flight: Bytes = list.new()
+                put_frame(mut flight, b'2', b"")
+                match exchange {
+                    0 => {
+                        for value in flight_rows() {
+                            put_text_row(mut flight, value)
+                        }
+                        put_frame(mut flight, b'C', b"SELECT 4\0")
+                        put_frame(mut flight, b'Z', b"I")
+                        // §53.2.7: ParameterStatus can come at any time, here
+                        // between two exchanges.
+                        put_frame(mut flight, b'S', b"standard_conforming_strings\0off\0")
+                    },
+                    1 => {
+                        put_text_row(mut flight, "next")
+                        put_frame(mut flight, b'C', b"SELECT 1\0")
+                        put_frame(mut flight, b'Z', b"I")
+                    },
+                    _ => {
+                        put_text_row(mut flight, "lost")
+                        put_frame(
+                            mut flight,
+                            b'E',
+                            b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0",
+                        )
+                    },
+                }
+                send_all(mut writer, flight)
+            }
+            drop(take writer)
+            expect_eof(mut reader)
+            return
         },
         LostBeforeExecute => {
             authenticate(mut reader, mut writer)
@@ -765,6 +856,57 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             conn = postgres.finish(take rows)
             result.unwrap(postgres.close(take conn, clock, deadline))
         },
+        WholeFlights => {
+            let mut conn = result.unwrap(take opened)
+            let deadline = DEADLINE + 10
+            for exchange in 0u32 .. 3 {
+                let mut expected: List[String] = list.new()
+                match exchange {
+                    0 => {
+                        expected = flight_rows()
+                    },
+                    1 => list.push(mut expected, string.from("next")),
+                    _ => list.push(mut expected, string.from("lost")),
+                }
+                let mut rows = result
+                    .unwrap(postgres.query(
+                    mut conn,
+                    "SELECT v FROM t",
+                    list.new(),
+                    clock,
+                    deadline,
+                ))
+                for value in expected {
+                    if !result.unwrap(postgres.next(mut rows)) {
+                        fail("a flight lost a row")
+                    }
+                    let row = option.unwrap(postgres.row(rows))
+                    if option.unwrap(postgres.data(row, 0)) != string.as_bytes(value) {
+                        fail("a flight changed a row")
+                    }
+                }
+                let ended = postgres.next(mut rows)
+                conn = postgres.finish(take rows)
+                if exchange < 2 {
+                    if result.unwrap(take ended) {
+                        fail("a flight gained a row")
+                    }
+                } else if let Error(Fatal(e)) = ended {
+                    assert(e.sqlstate == "57P01")
+                } else {
+                    fail("the server's last error must come before the end of the stream")
+                }
+                if exchange == 1 {
+                    let known = option.unwrap(postgres.parameters(conn))
+                    if !optional_text_is(known.standard_conforming_strings, "off") {
+                        fail("bytes that followed ReadyForQuery were lost")
+                    }
+                }
+            }
+            if let Some(_) = postgres.transaction(conn) {
+                fail("a connection the server shut down must be retired")
+            }
+        },
         LostBeforeExecute => {
             let mut conn = result.unwrap(take opened)
             match postgres.execute(mut conn, "COMMIT", list.new(), clock, DEADLINE + 10) {
@@ -874,7 +1016,19 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
     }
 }
 
+// A five-byte frame header always spans fragments of at most four bytes.
 fn simulate(tasks: Tasks, seed: u64, script: Script, own_deadline: bool) waits {
+    simulate_link(tasks, seed, script, own_deadline, 64, 4)
+}
+
+fn simulate_link(
+    tasks: Tasks,
+    seed: u64,
+    script: Script,
+    own_deadline: bool,
+    queue_bytes: u64,
+    fragment_bytes: u64,
+) waits {
     let (initial, clock) = std.sim.world.new(seed, 0, 0)
     let mut world = take initial
     let plan = std.sim.world.detach(mut world)
@@ -883,7 +1037,15 @@ fn simulate(tasks: Tasks, seed: u64, script: Script, own_deadline: bool) waits {
     let link = task.spawn(
         tasks,
         bytes 4194304,
-        Link(port: take port, clock: clock, plan: take plan, tasks, network: net),
+        Link(
+            port: take port,
+            clock: clock,
+            plan: take plan,
+            tasks,
+            network: net,
+            queue_bytes,
+            fragment_bytes,
+        ),
         serve_link,
     )
     let (listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 1))
@@ -967,6 +1129,24 @@ fn fused_flights(tasks: Tasks, e: Env) -> Result[(), ()] waits {
 @test
 fn bulk_rows_one_execute(tasks: Tasks, e: Env) -> Result[(), ()] waits {
     simulate(tasks, test_seed(e), BulkRows, false)
+    Ok(())
+}
+
+/// bug: a client that receives ahead loses or misorders what one receive
+/// brought: the rest of a split header or body, bytes that follow
+/// ReadyForQuery, or an error that the end of the stream follows.
+/// oracle: the bytes the peer sent, however the link cuts them. The first link
+/// splits every header, and the others also deliver many messages at once.
+@test
+fn flights_cut_anywhere(tasks: Tasks, e: Env) -> Result[(), ()] waits {
+    let seed = test_seed(e)
+    simulate(tasks, seed, WholeFlights, false)
+    for i in 0u64 .. 24 {
+        // The simulated network carries at most 4,000 bytes per receive.
+        for width in [24u64, 200u64, 3000u64] {
+            simulate_link(tasks, int.wrapping_add(seed, i), WholeFlights, false, 4096, width)
+        }
+    }
     Ok(())
 }
 
