@@ -208,14 +208,24 @@ fn transport(e: NetError) -> Error {
     match e {
         TimedOut => OutcomeUnknown(e),
         Aborted => OutcomeUnknown(e),
-        _ => Network(e),
+        Denied
+            | Refused
+            | Unreachable
+            | InUse
+            | Reset
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => Network(e),
     }
 }
 
 fn scram_error(e: secret.ScramError) -> Error {
     match e {
         Net(reason) => transport(reason),
-        _ => Scram(e),
+        Denied | Transcript | Iterations | Binding => Scram(e),
     }
 }
 
@@ -887,7 +897,17 @@ fn parameter_size(p: Param) -> u64 {
 fn put_parameter(mut b: Bytes, p: Param) {
     let len: u32 = match p {
         Null => 4294967295,
-        _ => int.narrow(parameter_size(p)),
+        Bool(..)
+            | Int2(..)
+            | Int4(..)
+            | Int8(..)
+            | Float8(..)
+            | Text(..)
+            | UntypedText(..)
+            | Bytea(..)
+            | Uuid(..)
+            | Timestamptz(..)
+            | Jsonb(..) => int.narrow(parameter_size(p)),
     }
     list.put_word_be(mut b, len)
     match p {
@@ -993,7 +1013,14 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
             UntypedText(value) => !std.list.contains(string.as_bytes(value), 0),
             Jsonb(value) => !std.list.contains(string.as_bytes(value), 0),
             Timestamptz(at) => option.is_some(instant_micros(at)),
-            _ => true,
+            Null
+                | Bool(..)
+                | Int2(..)
+                | Int4(..)
+                | Int8(..)
+                | Float8(..)
+                | Bytea(..)
+                | Uuid(..) => true,
         }
         if !valid {
             return Error(InvalidRequest)
@@ -1407,7 +1434,14 @@ pub fn data(r: Row, index: u64) -> Option[View[Bytes]] in r {
         Text => Some(list.slice(r.body, cell.low, cell.high)),
         OtherText => Some(list.slice(r.body, cell.low, cell.high)),
         Jsonb => Some(list.slice(r.body, cell.low + 1, cell.high)),
-        _ => None,
+        Null
+            | Bool(..)
+            | Int2(..)
+            | Int4(..)
+            | Int8(..)
+            | Float8(..)
+            | Uuid(..)
+            | Timestamptz(..) => None,
     }
 }
 

@@ -202,7 +202,27 @@ pub fn next(mut rows: Rows) -> Result[bool, Error] waits {
         Error(RolledBack) => {
             rows.live = Some(take s)
         },
-        _ => {
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => {
             rows.phase = Complete
         },
     }
