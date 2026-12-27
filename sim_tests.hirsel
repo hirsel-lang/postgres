@@ -439,11 +439,60 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
                         && e.position == Some(4294967295),
                 )
             },
-            _ => fail("ErrorResponse field order"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("ErrorResponse field order"),
         },
         PositionOverflow => match take opened {
             Error(Protocol(Fields)) => (),
-            _ => fail("ErrorResponse position overflow")
+            Ok(..)
+                | Error(
+                    postgres.Protocol(
+                        postgres.Length
+                            | postgres.Tag(..)
+                            | postgres.Truncated
+                            | postgres.Fields
+                            | postgres.AuthenticationOrder
+                            | postgres.UnverifiedServer
+                            | postgres.SslReply(..)
+                            | postgres.CancelReply,
+                    )
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("ErrorResponse position overflow")
         },
         StartupError => match take opened {
             Error(Fatal(e)) => {
@@ -460,17 +509,86 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
                     fail("startup ErrorResponse lost its detail")
                 }
             },
-            _ => fail("expected a fatal startup ErrorResponse"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("expected a fatal startup ErrorResponse"),
         },
         CommaHost => match take opened {
             Error(InvalidRequest) => {},
-            _ => fail(
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail(
                 "a host that is not one DNS name or IP literal must be refused before dialing",
             ),
         },
         TruncatedFrame => match take opened {
             Error(Protocol(Truncated)) => {},
-            _ => fail("EOF inside ErrorResponse must report a truncated frame"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(
+                        postgres.Length
+                            | postgres.Tag(..)
+                            | postgres.Truncated
+                            | postgres.Fields
+                            | postgres.AuthenticationOrder
+                            | postgres.UnverifiedServer
+                            | postgres.SslReply(..)
+                            | postgres.CancelReply,
+                    )
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("EOF inside ErrorResponse must report a truncated frame"),
         },
         ReadyDeadline => match take opened {
             Error(OutcomeUnknown(TimedOut)) => {
@@ -478,7 +596,41 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
                     fail("waiting for ReadyForQuery ended at the wrong virtual time")
                 }
             },
-            _ => fail("startup must wait for ReadyForQuery until the deadline"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(
+                            Denied
+                                | Refused
+                                | Unreachable
+                                | InUse
+                                | Reset
+                                | TimedOut
+                                | Aborted
+                                | Other(..)
+                                | Tls(..)
+                                | BoundNotListening(..)
+                                | Oversize(..)
+                                | Exhausted
+                                | NoSpace,
+                        )
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("startup must wait for ReadyForQuery until the deadline"),
         },
         FatalDuringSync => {
             let mut conn = result.unwrap(take opened)
@@ -499,7 +651,27 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
                             fail("expected the shutdown diagnostic sent during Sync")
                         }
                     },
-                    _ => fail("fatal ErrorResponse during Sync must end the exchange"),
+                    Ok(..)
+                        | Error(
+                            postgres.Protocol(..)
+                                | postgres.Network(..)
+                                | postgres.OutcomeUnknown(..)
+                                | postgres.EndOfStream
+                                | postgres.MissingAlpn
+                                | postgres.TlsRequired
+                                | postgres.UpgradeUnavailable
+                                | postgres.UnsupportedAuthentication(..)
+                                | postgres.Scram(..)
+                                | postgres.Encoding
+                                | postgres.Sql(..)
+                                | postgres.Fatal(..)
+                                | postgres.RolledBack
+                                | postgres.InvalidRequest
+                                | postgres.RequestTooLarge
+                                | postgres.NoAddress
+                                | postgres.ConnectionClosed
+                                | postgres.CancelUnavailable,
+                        ) => fail("fatal ErrorResponse during Sync must end the exchange"),
                 }
             }
             if let Some(_) = postgres.transaction(conn) {
@@ -597,14 +769,54 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             let mut conn = result.unwrap(take opened)
             match postgres.execute(mut conn, "COMMIT", list.new(), clock, DEADLINE + 10) {
                 Error(EndOfStream) => {},
-                _ => fail("a statement that was never executed has a known outcome"),
+                Ok(..)
+                    | Error(
+                        postgres.Protocol(..)
+                            | postgres.Network(..)
+                            | postgres.OutcomeUnknown(..)
+                            | postgres.EndOfStream
+                            | postgres.MissingAlpn
+                            | postgres.TlsRequired
+                            | postgres.UpgradeUnavailable
+                            | postgres.UnsupportedAuthentication(..)
+                            | postgres.Scram(..)
+                            | postgres.Encoding
+                            | postgres.Sql(..)
+                            | postgres.Fatal(..)
+                            | postgres.RolledBack
+                            | postgres.InvalidRequest
+                            | postgres.RequestTooLarge
+                            | postgres.NoAddress
+                            | postgres.ConnectionClosed
+                            | postgres.CancelUnavailable,
+                    ) => fail("a statement that was never executed has a known outcome"),
             }
         },
         LostAfterExecute => {
             let mut conn = result.unwrap(take opened)
             match postgres.execute(mut conn, "COMMIT", list.new(), clock, DEADLINE + 10) {
                 Error(OutcomeUnknown(_)) => {},
-                _ => fail("a commit cut off inside its reply has an unknown outcome"),
+                Ok(..)
+                    | Error(
+                        postgres.Protocol(..)
+                            | postgres.Network(..)
+                            | postgres.OutcomeUnknown(..)
+                            | postgres.EndOfStream
+                            | postgres.MissingAlpn
+                            | postgres.TlsRequired
+                            | postgres.UpgradeUnavailable
+                            | postgres.UnsupportedAuthentication(..)
+                            | postgres.Scram(..)
+                            | postgres.Encoding
+                            | postgres.Sql(..)
+                            | postgres.Fatal(..)
+                            | postgres.RolledBack
+                            | postgres.InvalidRequest
+                            | postgres.RequestTooLarge
+                            | postgres.NoAddress
+                            | postgres.ConnectionClosed
+                            | postgres.CancelUnavailable,
+                    ) => fail("a commit cut off inside its reply has an unknown outcome"),
             }
             if let Some(_) = postgres.transaction(conn) {
                 fail("a lost connection must be retired")
@@ -614,7 +826,36 @@ fn client(net: Net, address: Addr, clock: Clock, script: Script, own_deadline: b
             let mut conn = result.unwrap(take opened)
             match postgres.execute(mut conn, "SELECT v", list.new(), clock, DEADLINE + 10) {
                 Error(Protocol(Fields)) => {},
-                _ => fail("damaged value \(index) must be refused"),
+                Ok(..)
+                    | Error(
+                        postgres.Protocol(
+                            postgres.Length
+                                | postgres.Tag(..)
+                                | postgres.Truncated
+                                | postgres.Fields
+                                | postgres.AuthenticationOrder
+                                | postgres.UnverifiedServer
+                                | postgres.SslReply(..)
+                                | postgres.CancelReply,
+                        )
+                            | postgres.Network(..)
+                            | postgres.OutcomeUnknown(..)
+                            | postgres.EndOfStream
+                            | postgres.MissingAlpn
+                            | postgres.TlsRequired
+                            | postgres.UpgradeUnavailable
+                            | postgres.UnsupportedAuthentication(..)
+                            | postgres.Scram(..)
+                            | postgres.Encoding
+                            | postgres.Sql(..)
+                            | postgres.Fatal(..)
+                            | postgres.RolledBack
+                            | postgres.InvalidRequest
+                            | postgres.RequestTooLarge
+                            | postgres.NoAddress
+                            | postgres.ConnectionClosed
+                            | postgres.CancelUnavailable,
+                    ) => fail("damaged value \(index) must be refused"),
             }
             if let Some(_) = postgres.transaction(conn) {
                 fail("a connection that sent a damaged value must be retired")
