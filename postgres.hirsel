@@ -374,6 +374,10 @@ fn cstring_end(b: Bytes, mut r: bitpack.Cursor) -> Result[u64, Error] {
     Ok(end)
 }
 
+fn has_nul(b: Bytes) -> bool {
+    option.is_some(std.list.find_byte(b, 0, list.len(b), 0))
+}
+
 fn text(b: Bytes) -> Result[String, Error] {
     match string.from_utf8(clone(b)) {
         Ok(take s) => Ok(take s),
@@ -1015,9 +1019,9 @@ fn bind_parameters(params: List[Param]) -> Result[Bytes, Error] {
         }
         size += 4 + n
         let valid = match p {
-            Text(value) => !std.list.contains(string.as_bytes(value), 0),
-            UntypedText(value) => !std.list.contains(string.as_bytes(value), 0),
-            Jsonb(value) => !std.list.contains(string.as_bytes(value), 0),
+            Text(value) => !has_nul(string.as_bytes(value)),
+            UntypedText(value) => !has_nul(string.as_bytes(value)),
+            Jsonb(value) => !has_nul(string.as_bytes(value)),
             Timestamptz(at) => option.is_some(instant_micros(at)),
             Null
                 | Bool(..)
@@ -1260,7 +1264,7 @@ pub fn query(
     if string.byte_len(sql) > SQL_LIMIT || list.len(params) > FIELD_LIMIT {
         return Error(RequestTooLarge)
     }
-    if std.list.contains(string.as_bytes(sql), 0) {
+    if has_nul(string.as_bytes(sql)) {
         return Error(InvalidRequest)
     }
     let kind = statement_kind(string.as_bytes(sql))
@@ -1375,7 +1379,7 @@ fn decode_value(oid: u32, size: u64, mut r: bitpack.Cursor) -> Result[Value, Err
         },
         _ => {
             let raw = bitpack.take_bytes(mut r, size) ?=> |_| fields()
-            if !string.is_utf8(raw) || std.list.contains(raw, 0) {
+            if !string.is_utf8(raw) || has_nul(raw) {
                 return Error(fields())
             }
             Ok(
