@@ -200,7 +200,27 @@ fn uuid_timestamptz_and_jsonb_agree_with_the_server(n: Net, c: Clock) waits {
         list.push(mut params, Jsonb(string.from(text)))
         match postgres.execute(mut conn, "SELECT $1", params, c, soon(c)) {
             Error(Sql(e)) => assert(e.sqlstate == state),
-            _ => fail("the server must refuse the JSON \(text)"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("the server must refuse the JSON \(text)"),
         }
     }
     assert(unsent(mut conn, c, "SELECT $1", Jsonb(string.from("\"\0\""))))
@@ -295,7 +315,27 @@ fn large_values_and_limits(n: Net, c: Clock) waits {
     list.push(mut params, Bytea(blob(2097152)))
     match postgres.query(mut conn, "SELECT $1", params, c, soon(c)) {
         Error(RequestTooLarge) => {},
-        _ => fail("a Bind over 2 MiB must be refused before it is sent"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("a Bind over 2 MiB must be refused before it is sent"),
     }
     let mut columns = string.from("SELECT 0")
     for _ in 1u64 .. 1024 {
@@ -312,14 +352,72 @@ fn large_values_and_limits(n: Net, c: Clock) waits {
         soon(c),
     ) {
         Error(Protocol(Length)) => {},
-        _ => fail("a DataRow over 2 MiB must be refused"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(
+                    postgres.Length
+                        | postgres.Tag(..)
+                        | postgres.Truncated
+                        | postgres.Fields
+                        | postgres.AuthenticationOrder
+                        | postgres.UnverifiedServer
+                        | postgres.SslReply(..)
+                        | postgres.CancelReply,
+                )
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("a DataRow over 2 MiB must be refused"),
     }
     assert(is_retired(conn))
     let mut wide = open(n, c)
     string.push(mut columns, ",0")
     match postgres.execute(mut wide, columns, list.new(), c, soon(c)) {
         Error(Protocol(Fields)) => {},
-        _ => fail("a row of 1025 fields must be refused"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(
+                    postgres.Length
+                        | postgres.Tag(..)
+                        | postgres.Truncated
+                        | postgres.Fields
+                        | postgres.AuthenticationOrder
+                        | postgres.UnverifiedServer
+                        | postgres.SslReply(..)
+                        | postgres.CancelReply,
+                )
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("a row of 1025 fields must be refused"),
     }
     assert(is_retired(wide))
 }
@@ -393,7 +491,27 @@ fn commit_of_a_failed_transaction_is_an_error(n: Net, c: Clock) waits {
         fail_transaction(mut conn, c)
         match postgres.execute(mut conn, sql, list.new(), c, soon(c)) {
             Error(RolledBack) => {},
-            _ => fail("\(sql) saved nothing and must be an error"),
+            Ok(..)
+                | Error(
+                    postgres.Protocol(..)
+                        | postgres.Network(..)
+                        | postgres.OutcomeUnknown(..)
+                        | postgres.EndOfStream
+                        | postgres.MissingAlpn
+                        | postgres.TlsRequired
+                        | postgres.UpgradeUnavailable
+                        | postgres.UnsupportedAuthentication(..)
+                        | postgres.Scram(..)
+                        | postgres.Encoding
+                        | postgres.Sql(..)
+                        | postgres.Fatal(..)
+                        | postgres.RolledBack
+                        | postgres.InvalidRequest
+                        | postgres.RequestTooLarge
+                        | postgres.NoAddress
+                        | postgres.ConnectionClosed
+                        | postgres.CancelUnavailable,
+                ) => fail("\(sql) saved nothing and must be an error"),
         }
         if sql == "COMMIT AND CHAIN" {
             assert(!is_idle(conn) && !is_failed(conn))
@@ -405,7 +523,27 @@ fn commit_of_a_failed_transaction_is_an_error(n: Net, c: Clock) waits {
     let mut rows = result.unwrap(postgres.query(mut conn, "COMMIT", list.new(), c, soon(c)))
     match postgres.next(mut rows) {
         Error(RolledBack) => {},
-        _ => fail("a cursor must report the lost commit too"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("a cursor must report the lost commit too"),
     }
     conn = postgres.finish(take rows)
     assert(is_idle(conn))
@@ -443,7 +581,27 @@ fn server_error_after_rows(n: Net, c: Clock) waits {
     }
     match postgres.next(mut rows) {
         Error(Sql(e)) => assert(e.sqlstate == "22012"),
-        _ => fail("the division by zero must end the rows"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("the division by zero must end the rows"),
     }
     conn = postgres.finish(take rows)
     assert(is_idle(conn) && ask(mut conn, c, "SELECT 'usable'") == "usable")
@@ -471,7 +629,27 @@ fn cancellation_stops_the_statement(n: Net, c: Clock, tasks: Tasks) waits {
     )
     match postgres.next(mut rows) {
         Error(Sql(e)) => assert(e.sqlstate == "57014"),
-        _ => fail("the server must report query_canceled"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("the server must report query_canceled"),
     }
     result.unwrap(task.join(take job))
     assert(is_retired(postgres.finish(take rows)))
@@ -500,7 +678,27 @@ fn connection_lost_during_commit_is_unknown(n: Net, c: Clock, tasks: Tasks) wait
         Error(
             EndOfStream,
         ) => fail("a commit with no reply was reported as an ordinary end of stream"),
-        _ => fail("a commit with no reply must be reported as unknown"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("a commit with no reply must be reported as unknown"),
     }
     result.unwrap(task.join(take job))
     assert(is_retired(conn))
@@ -521,7 +719,27 @@ fn terminated_statement_is_fatal(n: Net, c: Clock, tasks: Tasks) waits {
     )
     match postgres.execute(mut conn, "SELECT pg_sleep(600)", list.new(), c, soon(c)) {
         Error(Fatal(e)) => assert(e.sqlstate == "57P01"),
-        _ => fail("the server must report admin_shutdown"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("the server must report admin_shutdown"),
     }
     result.unwrap(task.join(take job))
     assert(is_retired(conn))
@@ -537,7 +755,27 @@ fn starttls_and_wrong_password(n: Net, c: Clock) waits {
     result.unwrap(postgres.close(take conn, c, soon(c)))
     match postgres.connect(n, trust(), config(c, "pencil2")) {
         Error(Fatal(e)) => assert(e.sqlstate == "28P01"),
-        _ => fail("the server must refuse a wrong password"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("the server must refuse a wrong password"),
     }
 }
 
@@ -840,7 +1078,27 @@ fn an_unfinished_claim_is_undone(n: Net, c: Clock, tasks: Tasks) waits {
                 )
                 match postgres.next(mut rows) {
                     Error(Sql(e)) => assert(e.sqlstate == "57014"),
-                    _ => fail("the server must report the cancelled lock wait"),
+                    Ok(..)
+                        | Error(
+                            postgres.Protocol(..)
+                                | postgres.Network(..)
+                                | postgres.OutcomeUnknown(..)
+                                | postgres.EndOfStream
+                                | postgres.MissingAlpn
+                                | postgres.TlsRequired
+                                | postgres.UpgradeUnavailable
+                                | postgres.UnsupportedAuthentication(..)
+                                | postgres.Scram(..)
+                                | postgres.Encoding
+                                | postgres.Sql(..)
+                                | postgres.Fatal(..)
+                                | postgres.RolledBack
+                                | postgres.InvalidRequest
+                                | postgres.RequestTooLarge
+                                | postgres.NoAddress
+                                | postgres.ConnectionClosed
+                                | postgres.CancelUnavailable,
+                        ) => fail("the server must report the cancelled lock wait"),
                 }
                 result.unwrap(task.join(take job))
                 conn = postgres.finish(take rows)

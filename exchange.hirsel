@@ -23,11 +23,34 @@ fn drain_error(mut rows: Rows, mut s: Session, synced: bool) -> Result[(), Error
 
 // Execute has been sent, so the server may have committed the statement.
 fn lost(take e: Error) -> Error {
-    match take e {
+    match e {
         EndOfStream => OutcomeUnknown(Reset),
         Protocol(Truncated) => OutcomeUnknown(Tls(Truncated)),
         Network(reason) => OutcomeUnknown(reason),
-        other => other,
+        Protocol(
+            Length
+                | Tag(..)
+                | Fields
+                | AuthenticationOrder
+                | UnverifiedServer
+                | SslReply(..)
+                | CancelReply,
+        )
+            | OutcomeUnknown(..)
+            | MissingAlpn
+            | TlsRequired
+            | UpgradeUnavailable
+            | UnsupportedAuthentication(..)
+            | Scram(..)
+            | Encoding
+            | Sql(..)
+            | Fatal(..)
+            | RolledBack
+            | InvalidRequest
+            | RequestTooLarge
+            | NoAddress
+            | ConnectionClosed
+            | CancelUnavailable => take e,
     }
 }
 
@@ -114,19 +137,21 @@ fn start_exchange(mut rows: Rows, mut s: Session) -> Result[(), Error] waits {
         let alone = s.transaction == Idle
         match bind(mut rows, mut s) {
             Ok(()) => return Ok(()),
-            Error(Sql(take e)) => {
+            Error(take failed) => {
+                let Sql(e) = view failed else {
+                    return Error(take failed)
+                }
                 if !outdated(e) {
-                    return Error(Sql(take e))
+                    return Error(take failed)
                 }
                 // The others are likely outdated too.
                 forget_all(mut s)
                 list.push(mut s.unwanted, rows.statement.id)
                 rows.statement.prepared = false
                 if !alone {
-                    return Error(Sql(take e))
+                    return Error(take failed)
                 }
             },
-            Error(take e) => return Error(take e),
         }
         rows.phase = Unstarted
         rows.statement.id = new_id(mut s)

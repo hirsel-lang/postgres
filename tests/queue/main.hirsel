@@ -173,7 +173,17 @@ fn claim(mut conn: postgres.Conn, c: Clock, params: List[postgres.Param]) -> Opt
         list.append(mut payload, option.unwrap(postgres.data(row, 2)))
         let after = match option.unwrap(postgres.field(row, 3)).value {
             Int8(x) => Some(x),
-            _ => None,
+            postgres.Null
+                | postgres.Bool(..)
+                | postgres.Int2(..)
+                | postgres.Int4(..)
+                | postgres.Float8(..)
+                | postgres.Text
+                | postgres.Bytea
+                | Uuid(..)
+                | postgres.Timestamptz(..)
+                | postgres.Jsonb
+                | postgres.OtherText => None,
         }
         (int8(row, 0), int8(row, 1), after)
     }
@@ -192,7 +202,17 @@ fn claim(mut conn: postgres.Conn, c: Clock, params: List[postgres.Param]) -> Opt
 fn int8(row: postgres.Row, column: u64) -> i64 {
     match option.unwrap(postgres.field(row, column)).value {
         Int8(x) => x,
-        _ => fail("column \(column) must be an int8"),
+        postgres.Null
+            | postgres.Bool(..)
+            | postgres.Int2(..)
+            | postgres.Int4(..)
+            | postgres.Float8(..)
+            | postgres.Text
+            | postgres.Bytea
+            | Uuid(..)
+            | postgres.Timestamptz(..)
+            | postgres.Jsonb
+            | postgres.OtherText => fail("column \(column) must be an int8"),
     }
 }
 
@@ -502,7 +522,7 @@ fn kill(n: Net, c: Clock, tasks: Tasks, run_: HostExec, program: String, output:
         list.swap(mut children, slot, last)
         match result.unwrap(exec.wait(mut victim, Never)) {
             Signalled(9) => {},
-            _ => fail("worker \(k) ended before it was killed"),
+            Exited(..) | Signalled(..) => fail("worker \(k) ended before it was killed"),
         }
         // The server may still finish the statement it had received.
         while option
@@ -523,7 +543,7 @@ fn kill(n: Net, c: Clock, tasks: Tasks, run_: HostExec, program: String, output:
         let mut p = take child
         match result.unwrap(exec.wait(mut p, Never)) {
             Exited(0) => {},
-            _ => fail("a worker failed"),
+            Exited(..) | Signalled(..) => fail("a worker failed"),
         }
     }
     say(output, "\(KILLS) workers killed, \(landed) of them holding a lease")

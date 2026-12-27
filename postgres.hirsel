@@ -286,8 +286,13 @@ fn fill(
                 },
             ),
             Ok(_) => {},
-            Error(Tls(Truncated)) => return Error(Protocol(Truncated)),
-            Error(e) => return Error(transport(e)),
+            Error(e) => return Error(
+                if let Tls(Truncated) = e {
+                    Protocol(Truncated)
+                } else {
+                    transport(e)
+                },
+            ),
         }
     }
     Ok(())
@@ -621,9 +626,10 @@ fn dial(n: Net, hostname: String, port: u16, until: Until) -> Result[(Socket, Ad
         let address = Addr(ip, port)
         match host.connect(n, address, until) {
             Ok(take s) => return Ok((take s, address)),
-            Error(TimedOut) => return Error(OutcomeUnknown(TimedOut)),
-            Error(Aborted) => return Error(OutcomeUnknown(Aborted)),
             Error(e) => {
+                if let TimedOut | Aborted = e {
+                    return Error(OutcomeUnknown(e))
+                }
                 last = e
             },
         }

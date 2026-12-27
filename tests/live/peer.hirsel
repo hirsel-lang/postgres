@@ -66,7 +66,7 @@ fn ask(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
 fn is_idle(conn: postgres.Conn) -> bool {
     match postgres.transaction(conn) {
         Some(Idle) => true,
-        _ => false,
+        None | Some(postgres.Idle | postgres.InTransaction | postgres.Failed) => false,
     }
 }
 
@@ -147,7 +147,15 @@ fn first(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
                 list.append(mut text, b"other ")
                 list.append(mut text, option.unwrap(postgres.data(row, 0)))
             },
-            _ => fail("\(sql) returned an unexpected type"),
+            postgres.Null
+                | postgres.Bool(..)
+                | postgres.Int2(..)
+                | postgres.Int8(..)
+                | postgres.Float8(..)
+                | postgres.Bytea
+                | Uuid(..)
+                | postgres.Timestamptz(..)
+                | postgres.Jsonb => fail("\(sql) returned an unexpected type"),
         }
     }
     assert(!result.unwrap(postgres.next(mut rows)))
@@ -159,14 +167,34 @@ fn first(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
 fn refused(mut conn: postgres.Conn, c: Clock, sql: String) -> String waits {
     match postgres.execute(mut conn, sql, list.new(), c, soon(c)) {
         Error(Sql(e)) => string.from(e.sqlstate),
-        _ => fail("expected an ordinary SQL error from \(sql)"),
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => fail("expected an ordinary SQL error from \(sql)"),
     }
 }
 
 fn is_failed(conn: postgres.Conn) -> bool {
     match postgres.transaction(conn) {
         Some(Failed) => true,
-        _ => false,
+        None | Some(postgres.Idle | postgres.InTransaction | postgres.Failed) => false,
     }
 }
 
@@ -248,7 +276,27 @@ fn unsent(mut conn: postgres.Conn, c: Clock, sql: String, take value: postgres.P
     list.push(mut params, take value)
     match postgres.query(mut conn, sql, params, c, soon(c)) {
         Error(InvalidRequest) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                postgres.Protocol(..)
+                    | postgres.Network(..)
+                    | postgres.OutcomeUnknown(..)
+                    | postgres.EndOfStream
+                    | postgres.MissingAlpn
+                    | postgres.TlsRequired
+                    | postgres.UpgradeUnavailable
+                    | postgres.UnsupportedAuthentication(..)
+                    | postgres.Scram(..)
+                    | postgres.Encoding
+                    | postgres.Sql(..)
+                    | postgres.Fatal(..)
+                    | postgres.RolledBack
+                    | postgres.InvalidRequest
+                    | postgres.RequestTooLarge
+                    | postgres.NoAddress
+                    | postgres.ConnectionClosed
+                    | postgres.CancelUnavailable,
+            ) => false,
     }
 }
 
