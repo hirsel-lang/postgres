@@ -1325,58 +1325,51 @@ fn row_description(b: Bytes) -> Result[List[u32], Error] {
     Ok(take columns)
 }
 
-fn decode_value(oid: u32, b: Bytes) -> Result[Value, Error] {
-    let mut r = body_cursor(b)?
+/// Reads one field of `size` bytes from the row's own cursor.
+fn decode_value(oid: u32, size: u64, mut r: bitpack.Cursor) -> Result[Value, Error] {
+    let width: u64 = match oid {
+        16 => 1,
+        21 => 2,
+        23 => 4,
+        20 | 701 | 1184 => 8,
+        2950 => 16,
+        _ => size,
+    }
+    if size != width {
+        return Error(fields())
+    }
     match oid {
         16 => {
             let byte: u8 = take_be(mut r)?
-            consumed(b, r)?
             if byte > 1 {
                 return Error(fields())
             }
             Ok(Bool(byte == 1))
         },
-        21 => {
-            let value: i16 = take_be(mut r)?
-            consumed(b, r)?
-            Ok(Int2(value))
-        },
-        23 => {
-            let value: i32 = take_be(mut r)?
-            consumed(b, r)?
-            Ok(Int4(value))
-        },
-        20 => {
-            let value: i64 = take_be(mut r)?
-            consumed(b, r)?
-            Ok(Int8(value))
-        },
-        701 => {
-            let bits: u64 = take_be(mut r)?
-            consumed(b, r)?
-            Ok(Float8(float.from_bits64(bits)))
-        },
-        17 => Ok(Bytea),
+        21 => Ok(Int2(take_be(mut r)?)),
+        23 => Ok(Int4(take_be(mut r)?)),
+        20 => Ok(Int8(take_be(mut r)?)),
+        701 => Ok(Float8(float.from_bits64(take_be(mut r)?))),
+        1184 => Ok(Timestamptz(instant(take_be(mut r)?))),
         2950 => {
             let high: u64 = take_be(mut r)?
             let low: u64 = take_be(mut r)?
-            consumed(b, r)?
             Ok(Uuid(Uuid(high, low)))
         },
-        1184 => {
-            let micros: i64 = take_be(mut r)?
-            consumed(b, r)?
-            Ok(Timestamptz(instant(micros)))
+        17 => {
+            skip_bytes(mut r, size)?
+            Ok(Bytea)
         },
         3802 => {
-            let version: u8 = take_be(mut r)?
-            if version != JSONB_VERSION || !string.is_utf8(list.slice(b, 1, list.len(b))) {
+            let raw = bitpack.take_bytes(mut r, size) ?=> |_| fields()
+            if size == 0 || raw[0] != JSONB_VERSION || !string.is_utf8(list.slice(raw, 1, size)) {
                 return Error(fields())
             }
             Ok(Jsonb)
         },
         _ => {
-            if !string.is_utf8(b) || std.list.contains(b, 0) {
+            let raw = bitpack.take_bytes(mut r, size) ?=> |_| fields()
+            if !string.is_utf8(raw) || std.list.contains(raw, 0) {
                 return Error(fields())
             }
             Ok(
@@ -1410,8 +1403,7 @@ fn decode_row(mut current: Row, columns: List[u32]) -> Result[(), Error] {
                 return Error(fields())
             }
             let length: u64 = int.narrow(size)
-            let raw = bitpack.take_bytes(mut r, length) ?=> |_| fields()
-            decode_value(oid, raw)?
+            decode_value(oid, length, mut r)?
         }
         list.push(mut current.cells, Cell(field: Field(oid, value), low, high: bitpack.position(r)))
     }
