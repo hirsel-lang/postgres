@@ -28,7 +28,7 @@ fn startup_law(outcome: Result[Conn, Error], scenario: String) -> bool {
         Error(MissingAlpn) => scenario == "alpn",
         Error(TlsRequired) => scenario == "ssl-refused",
         Error(Network(Tls(Protocol(0)))) => scenario == "ssl-extra",
-        _ => false,
+        Ok(..) | Error(..) => false,
     }
 }
 
@@ -49,7 +49,7 @@ fn integer_row(rows: Rows, val: i32) -> bool {
     }
     match field(current, 0) {
         Some(Field(oid: 23, value: Int4(v))) => v == val,
-        _ => false,
+        Some(..) | None => false,
     }
 }
 
